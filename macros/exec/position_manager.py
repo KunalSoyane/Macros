@@ -252,7 +252,7 @@ class PositionManager:
         Fetch latest market price, candle high/low, source_ts, and stale flag.
         Returns: (live_price, high_price, low_price, source_ts, is_stale)
         """
-        max_age = getattr(settings, "QUOTE_MAX_AGE_SEC", 600)
+        max_age = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", getattr(settings, "QUOTE_MAX_AGE_SEC", 60))
         now_ts = time.time()
 
         # 1. Try Redis cached 5m candles
@@ -454,16 +454,27 @@ class PositionManager:
                 )
 
                 if is_stale:
+                    stale_limit = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", getattr(settings, "QUOTE_MAX_AGE_SEC", 60))
                     log.warning(
                         "⚠️ STALE QUOTE for %s: quote age exceeds %ds (source_ts=%s). Skipping stops/TP evaluation.",
                         symbol,
-                        getattr(settings, "QUOTE_MAX_AGE_SEC", 600),
+                        stale_limit,
                         source_ts,
                     )
+                    # Set freeze flag in Redis to block new entries on stale symbols
+                    try:
+                        self.r.set(
+                            f"macros:freeze:stale_quote:{symbol}",
+                            f"Stale quote (age > {stale_limit}s)",
+                            ex=300,
+                        )
+                    except Exception as r_exc:
+                        log.debug("Could not set stale quote freeze in Redis: %s", r_exc)
+
                     self.alerter.send_alert(
                         title="⚠️ Stale Price Quote Detected",
                         description=(
-                            f"**{symbol}** quote is stale (age > {getattr(settings, 'QUOTE_MAX_AGE_SEC', 600)}s).\n"
+                            f"**{symbol}** quote is stale (age > {stale_limit}s).\n"
                             f"SL/TP and trailing stop checks suspended for this position until fresh ticks arrive."
                         ),
                         color=COLOR_AMBER,
@@ -557,18 +568,18 @@ class PositionManager:
                     hit_reason = "🚨 MANUAL PANIC SQUARE-OFF"
                 elif is_eod_panic and product == "MIS" and segment == "EQUITY":
                     hit_reason = "⏰ 3:15 PM AUTO-SQUARE-OFF"
-                elif is_long and (high_price >= tp or live_price >= tp):
-                    hit_reason = "🎯 TAKE PROFIT HIT"
-                    fill_price = tp
                 elif is_long and (low_price <= sl or live_price <= sl):
                     hit_reason = "🛑 STOP LOSS HIT"
                     fill_price = sl
-                elif not is_long and (low_price <= tp or live_price <= tp):
+                elif is_long and (high_price >= tp or live_price >= tp):
                     hit_reason = "🎯 TAKE PROFIT HIT"
                     fill_price = tp
                 elif not is_long and (high_price >= sl or live_price >= sl):
                     hit_reason = "🛑 STOP LOSS HIT"
                     fill_price = sl
+                elif not is_long and (low_price <= tp or live_price <= tp):
+                    hit_reason = "🎯 TAKE PROFIT HIT"
+                    fill_price = tp
 
                 # Check CRYPTO Liquidation
                 liq_price = pos.get("liquidation_price")

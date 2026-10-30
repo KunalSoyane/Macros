@@ -91,13 +91,12 @@ class MarketDataCollector:
             count = days * 288  # 288 5m bars per day
             candles = self.coindcx_client.fetch_candles(pair="B-BTC_USDT", symbol=symbol, limit=count)
         else:
-            instrument_key = f"NSE_EQ|{symbol}"
             candles = self.upstox_client.fetch_historical_candles(
-                instrument_key=instrument_key,
+                instrument_key=None,
                 symbol=symbol,
                 from_date=from_date,
                 to_date=now,
-                interval="5minute",
+                interval="1minute",
             )
 
         if not candles:
@@ -138,8 +137,14 @@ class MarketDataCollector:
                 res = session.execute(stmt)
                 rows_inserted += (res.rowcount if res.rowcount is not None and res.rowcount >= 0 else len(chunk))
 
-        # 4. Cache latest 100 candles into Redis for hot lookup
-        latest_100 = sorted(valid_candles, key=lambda c: c.ts)[-100:]
+        # 4. Cache latest 100 5m candles into Redis for hot lookup
+        if symbol == "BTCUSDT":
+            cache_candles = sorted(valid_candles, key=lambda c: c.ts)[-100:]
+        else:
+            from core.data.resampler import resample_1m_to_timeframe
+            resampled_5m = resample_1m_to_timeframe(valid_candles, timeframe="5m", exclude_in_progress=False)
+            cache_candles = sorted(resampled_5m, key=lambda c: c.ts)[-100:]
+
         cache_key = f"candles:5m:{symbol}"
         serialized = json.dumps(
             [
@@ -151,7 +156,7 @@ class MarketDataCollector:
                     "close": c.close,
                     "volume": c.volume,
                 }
-                for c in latest_100
+                for c in cache_candles
             ]
         )
         self.r.setex(cache_key, 86400, serialized)  # 24 hour TTL

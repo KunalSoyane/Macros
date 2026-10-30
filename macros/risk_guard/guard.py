@@ -27,6 +27,14 @@ from risk_guard.killswitch import KillSwitchMonitor
 from risk_guard.shrink import shrink_proposal_size
 from risk_guard.signer import build_signed_order
 
+try:
+    from config import settings
+except ImportError:
+    try:
+        from macros.config import settings  # type: ignore[no-reuse-def]
+    except ImportError:
+        settings = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +80,22 @@ class RiskGuard:
         frozen, freeze_reason = self.killswitch.evaluate_state(current_equity, current_daily_pnl)
         if frozen and not is_exit:
             reason = f"Entry rejected: Trading frozen ({freeze_reason})"
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=reason,
+            )
+            return decision, None
+
+        # ── 1b. Data Provenance Check (Phase A1) ──────────────────────────────
+        prop_source = str(proposal.get("source", "upstox_live"))
+        _env = getattr(settings, "MACROS_ENV", "dev") if settings is not None else "dev"
+        if _env != "dev" and prop_source == "synthetic":
+            reason = f"Entry rejected: Synthetic data source forbidden in {_env} mode"
             decision = self._record_decision(
                 proposal_id=proposal_id,
                 symbol=symbol,

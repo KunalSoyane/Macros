@@ -59,5 +59,14 @@ class ConstraintChecker:
             if op_fn is not None and not op_fn(lhs, rhs):
                 violations.append(f"{name}: {expr} (evaluated {lhs} {op_str} {rhs} as False)")
 
+        # Phase C5: Minimum RR >= 2.0 invariant
+        sl_val = params.get("sl_multiplier", params.get("atr_sl_mult"))
+        tp_val = params.get("tp_multiplier", params.get("atr_tp_mult"))
+        if sl_val is not None and tp_val is not None and sl_val > 0:
+            if tp_val < 2.0 * sl_val - 1e-6:
+                violations.append(
+                    f"rr_ge_2: tp ({tp_val}) must be >= 2.0 * sl ({sl_val})"
+                )
+
         return violations
 

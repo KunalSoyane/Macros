@@ -12,6 +12,7 @@ import httpx
 import redis
 
 from config import settings
+from core.data.instruments import resolve_instrument_key
 from core.data.validator import CandleData, CandleValidator
 from login.upstox_login import UPSTOX_TOKEN_REDIS_KEY, get_redis_client
 
@@ -49,16 +50,34 @@ class UpstoxDataClient:
 
     def fetch_historical_candles(
         self,
-        instrument_key: str,
+        instrument_key: str | None,
         symbol: str,
         from_date: datetime,
         to_date: datetime,
-        interval: str = "5minute",
+        interval: str = "1minute",
     ) -> list[CandleData]:
         """
         Fetch historical candles from Upstox.
         Endpoint: /v2/historical-candle/{instrument_key}/{interval}/{to_date}/{from_date}
+        Note: Upstox V2 API supports intervals: 1minute, 30minute, day, week, month.
         """
+        if not instrument_key or not instrument_key.startswith("NSE_EQ|INE"):
+            try:
+                instrument_key = resolve_instrument_key(symbol)
+            except Exception as r_err:
+                logger.warning("Could not resolve ISIN instrument key for %s: %s", symbol, r_err)
+                instrument_key = instrument_key or f"NSE_EQ|{symbol}"
+
+        # Normalize interval to Upstox V2 supported strings
+        if interval in ("1m", "1min", "1minute"):
+            api_interval = "1minute"
+        elif interval in ("30m", "30min", "30minute"):
+            api_interval = "30minute"
+        elif interval in ("1d", "day", "daily"):
+            api_interval = "day"
+        else:
+            api_interval = "1minute"
+
         token = self.get_access_token()
         headers = {
             "Accept": "application/json",
@@ -68,14 +87,13 @@ class UpstoxDataClient:
 
         to_str = to_date.strftime("%Y-%m-%d")
         from_str = from_date.strftime("%Y-%m-%d")
-        url = f"{UPSTOX_V2_BASE}/historical-candle/{instrument_key}/{interval}/{to_str}/{from_str}"
+        url = f"{UPSTOX_V2_BASE}/historical-candle/{instrument_key}/{api_interval}/{to_str}/{from_str}"
 
         try:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.get(url, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json().get("data", {}).get("candles", [])
-                    # Upstox candle format: [timestamp_iso, open, high, low, close, volume, open_interest]
                     candles: list[CandleData] = []
                     for row in data:
                         ts = datetime.fromisoformat(row[0])
@@ -90,19 +108,78 @@ class UpstoxDataClient:
                                 low=float(row[3]),
                                 close=float(row[4]),
                                 volume=float(row[5]),
-                                interval="5m" if "5" in interval else "1m",
-                                source="upstox",
+                                interval="1m" if api_interval == "1minute" else api_interval,
+                                source="upstox_hist",
                             )
                         )
+                    candles.sort(key=lambda c: c.ts)
                     return self.validator.validate_series(candles)
                 else:
-                    logger.debug("Upstox API returned status %d: %s", resp.status_code, resp.text)
+                    logger.warning("Upstox historical API returned status %d for %s: %s", resp.status_code, symbol, resp.text)
         except Exception as exc:
-            logger.debug("Upstox historical candles query error: %s", exc)
+            logger.warning("Upstox historical candles query error for %s: %s", symbol, exc)
 
-        # In paper mode or when API returns non-200, generate realistic synthetic historical data
-        if settings.is_paper():
+        # In dev mode ONLY, generate synthetic candles
+        if settings.MACROS_ENV == "dev":
             return self._generate_synthetic_historical_candles(symbol, from_date, to_date)
+
+        return []
+
+    def fetch_intraday_candles(
+        self,
+        instrument_key: str | None = None,
+        symbol: str = "",
+    ) -> list[CandleData]:
+        """
+        Fetch today's intraday 1-minute candles from Upstox.
+        Endpoint: /v2/historical-candle/intraday/{instrument_key}/1minute
+        """
+        if not instrument_key or not instrument_key.startswith("NSE_EQ|INE"):
+            try:
+                instrument_key = resolve_instrument_key(symbol)
+            except Exception as r_err:
+                logger.warning("Could not resolve ISIN instrument key for %s: %s", symbol, r_err)
+                instrument_key = instrument_key or f"NSE_EQ|{symbol}"
+
+        url = f"{UPSTOX_V2_BASE}/historical-candle/intraday/{instrument_key}/1minute"
+        token = self.get_access_token()
+        headers = {"Accept": "application/json"}
+        if token and not token.startswith("paper_"):
+            headers["Authorization"] = f"Bearer {token}"
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json().get("data", {}).get("candles", [])
+                    candles: list[CandleData] = []
+                    for row in data:
+                        ts = datetime.fromisoformat(row[0])
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=timezone.utc)
+                        candles.append(
+                            CandleData(
+                                symbol=symbol,
+                                ts=ts,
+                                open=float(row[1]),
+                                high=float(row[2]),
+                                low=float(row[3]),
+                                close=float(row[4]),
+                                volume=float(row[5]),
+                                interval="1m",
+                                source="upstox_live",
+                            )
+                        )
+                    candles.sort(key=lambda c: c.ts)
+                    return self.validator.validate_series(candles)
+                else:
+                    logger.warning("Upstox intraday query failed (%d) for %s: %s", resp.status_code, symbol, resp.text)
+        except Exception as exc:
+            logger.warning("Upstox intraday request error for %s: %s", symbol, exc)
+
+        if settings.MACROS_ENV == "dev":
+            now = datetime.now(timezone.utc)
+            return self._generate_synthetic_historical_candles(symbol, now - timedelta(days=1), now)
 
         return []
 
@@ -112,8 +189,13 @@ class UpstoxDataClient:
         from_date: datetime,
         to_date: datetime,
     ) -> list[CandleData]:
-        """Generate realistic synthetic 5-minute candles for paper trading & backtesting."""
+        """Generate realistic synthetic 5-minute candles for paper trading & backtesting in dev only."""
+        if settings.MACROS_ENV != "dev":
+            raise RuntimeError(
+                f"Synthetic market data is strictly forbidden when MACROS_ENV != 'dev' (current: {settings.MACROS_ENV})"
+            )
         logger.info("Generating realistic synthetic 5m candles for %s from %s to %s", symbol, from_date.date(), to_date.date())
+
         # Base prices for known symbols
         base_prices = {
             "RELIANCE": 1280.0,

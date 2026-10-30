@@ -11,6 +11,9 @@ import pytest
 def set_paper_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure tests always run against paper env, never live."""
     monkeypatch.setenv("MACROS_ENV", "paper")
+    from config import settings
+    if not settings.RISK_SIGNING_KEY.get_secret_value():
+        monkeypatch.setattr(settings.RISK_SIGNING_KEY, "get_secret_value", lambda: "a" * 64)
 
 
 @pytest.fixture

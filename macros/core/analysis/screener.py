@@ -224,3 +224,40 @@ class SymbolScreener:
             row[0]: {"sector": row[1], "lot_size": row[2], "tick_size": row[3]}
             for row in rows
         }
+
+
+def check_fee_viability(
+    price: float,
+    atr: float,
+    max_cost_r: float = 0.25,
+    fee_viability_k: float = 0.75,
+    product: str = "equity_intraday",
+) -> tuple[bool, float, float]:
+    """
+    Phase C3: Fee-viability pre-screen.
+
+    Enforces that round-trip transaction costs do not consume more than
+    max_cost_r of 1R risk at the natural ATR stop distance.
+
+    Formula:
+        fees_per_share = round_trip_fees(price, price, product)
+        required_sl_pct = fees_per_share / (max_cost_r * price)
+        max_allowed_sl_pct = fee_viability_k * (atr / price)
+        viable = required_sl_pct <= max_allowed_sl_pct
+
+    Returns:
+        (is_viable, required_sl_pct, max_allowed_sl_pct)
+    """
+    if price <= 0.0 or atr <= 0.0:
+        return False, 0.0, 0.0
+
+    from exec.fees import calculate_round_trip_fees
+    fee_res = calculate_round_trip_fees(price, price, product=product)
+    fees_per_share = fee_res.total_fee
+
+    required_sl_pct = fees_per_share / (max_cost_r * price)
+    atr_pct = atr / price
+    max_allowed_sl_pct = fee_viability_k * atr_pct
+
+    is_viable = required_sl_pct <= max_allowed_sl_pct
+    return is_viable, required_sl_pct, max_allowed_sl_pct

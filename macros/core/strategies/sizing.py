@@ -207,35 +207,12 @@ def compute_sl_tp(
         if tp_dist < sl_dist * min_rr_ratio:
             tp_dist = sl_dist * min_rr_ratio
 
-    # ── Fee-floor enforcement ─────────────────────────────────────────────────
-    # Ensure the stop distance is wide enough that round-trip fees never exceed
-    # MAX_COST_R of 1R, regardless of the volatility regime.  Uses an 85%
-    # target (cost_R ≤ 0.85 × max_cost_r) so the expectancy check also passes.
-    #
-    # Approximation of Upstox MIS round-trip fee (per-leg brokerage capped at
-    # ₹20, plus STT/exchange/GST ≈ 0.04% of turnover):
-    #   approx_fee ≈ 2 × min(20, 0.1% × notional) + 0.04% × notional
-    # We use 0.045% to ensure the approximation slightly over-estimates actual
-    # fees so the floor is conservative (wider stops are always safer).
-    try:
-        from config import settings as _cfg
-        _max_cost_r: float = getattr(_cfg, "MAX_COST_R", 0.25)
-    except Exception:
-        _max_cost_r = 0.25
-
-    _target = 0.85  # aim for cost_R ≤ 85% of max_cost_r after widening
-    _leg_brokerage = min(20.0, 0.001 * entry_price)
-    _approx_rt_fee = 2.0 * _leg_brokerage + 0.00045 * entry_price  # conservative over-estimate
-    _min_sl_dist = _approx_rt_fee / (_max_cost_r * _target)
-    if sl_dist < _min_sl_dist:
-        logger.debug(
-            "compute_sl_tp: widening sl_dist %.4f → %.4f (fee-floor: approx_fee=%.4f, max_cost_r=%.2f)",
-            sl_dist, _min_sl_dist, _approx_rt_fee, _max_cost_r,
-        )
-        sl_dist = _min_sl_dist
-        # Maintain R/R ≥ min_rr_ratio with the widened stop
-        if tp_dist < sl_dist * min_rr_ratio:
-            tp_dist = sl_dist * min_rr_ratio
+    # ── B2: Fee-floor widening REMOVED ─────────────────────────────────────
+    # The old code widened SL to ensure round-trip fees < MAX_COST_R of 1R.
+    # This distorted RR (audit showed 1.88 instead of 2.0) and caused targets
+    # to be unreachable. Fee viability is now enforced as a REJECTION gate in
+    # the allocator (edge_below_cost filter) rather than silently widening the
+    # stop. This preserves the intended RR ratio and guarantees RR >= min_rr_ratio.
 
     if side == "BUY":
         sl = round(entry_price - sl_dist, 2)
@@ -296,6 +273,7 @@ def size_proposal(
     trade_history_wins: int | None = None,
     trade_history_total: int | None = None,
     risk_inr: float | None = None,
+    slippage_pct: float = 0.0,
 ) -> SizingResult:
     """
     Compute requested lot quantity that fits within the risk budget and notional limits.
@@ -316,7 +294,15 @@ def size_proposal(
       If trade_history_total and risk_inr are omitted, legacy risk budget
       r = equity * max_risk_pct / 100 is used.
     """
-    risk_per_share = abs(entry_price - sl)
+    if slippage_pct > 0.0:
+        if side.upper() == "BUY":
+            worst_entry = entry_price * (1.0 + slippage_pct)
+            risk_per_share = max(0.001, worst_entry - sl)
+        else:
+            worst_entry = entry_price * (1.0 - slippage_pct)
+            risk_per_share = max(0.001, sl - worst_entry)
+    else:
+        risk_per_share = abs(entry_price - sl)
     effective_crypto_leverage = crypto_max_leverage if crypto_max_leverage is not None else (
         getattr(settings, "CRYPTO_MAX_LEVERAGE", 5.0) if settings is not None else 5.0
     )

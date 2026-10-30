@@ -22,10 +22,10 @@ logger = logging.getLogger(__name__)
 # Default immutable parameter boundaries
 DEFAULT_BOUNDS: dict[str, tuple[float, float]] = {
     "strategy_weight": (0.1, 1.0),
-    "confidence_threshold": (0.3, 0.9),
+    "confidence_threshold": (0.45, 0.85),
     "sizing_multiplier": (0.5, 2.0),
-    "tp_multiplier": (1.0, 5.0),
-    "sl_multiplier": (0.5, 3.0),
+    "tp_multiplier": (1.6, 5.0),
+    "sl_multiplier": (0.8, 2.5),
 }
 
 
@@ -55,9 +55,20 @@ class BoundedOptimizer:
         self.bounds = custom_bounds or dict(settings.PARAM_BOUNDS) or dict(DEFAULT_BOUNDS)
 
     def get_bounds(self, param_name: str) -> tuple[float, float]:
-        """Retrieve min and max bounds for parameter."""
-        # Check base param name without suffix
+        """Retrieve min and max bounds for parameter (Phase C5 lockdown)."""
+        # C5: Tightened parameter boundaries
+        C5_BOUNDS: dict[str, tuple[float, float]] = {
+            "confidence_threshold": (0.45, 0.85),
+            "sl_multiplier": (0.8, 2.5),
+            "atr_sl_mult": (0.8, 2.5),
+            "tp_multiplier": (1.6, 5.0),
+            "atr_tp_mult": (1.6, 5.0),
+        }
         base = param_name.split(".")[0]
+        if base in C5_BOUNDS:
+            return C5_BOUNDS[base]
+        if param_name in C5_BOUNDS:
+            return C5_BOUNDS[param_name]
         return self.bounds.get(base, self.bounds.get(param_name, (0.1, 5.0)))
 
     def clamp_parameter(self, param_name: str, value: float) -> float:
@@ -173,10 +184,10 @@ class BoundedOptimizer:
         return adjustments
 
 
-_ATR_SL_GRID = [1.5, 2.0, 2.5, 3.0]
-_RR_GRID = [1.5, 2.0, 2.5, 3.0]
+_ATR_SL_GRID = [1.5, 2.0, 2.5]
+_RR_GRID = [2.0, 2.5, 3.0]
 GRID_PAIRS: list[tuple[float, float]] = [
-    (atr, rr) for atr in _ATR_SL_GRID for rr in _RR_GRID
+    (atr, rr) for atr in _ATR_SL_GRID for rr in _RR_GRID if rr >= 2.0
 ]
 
 

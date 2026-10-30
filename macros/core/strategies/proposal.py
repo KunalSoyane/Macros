@@ -48,6 +48,7 @@ class Proposal:
     rr: float = 2.0
     cost_r: float = 0.0
     p_star: float = 0.0
+    source: str = "upstox_live"  # "upstox_live" | "upstox_hist" | "synthetic"
 
     # Auto-generated fields
     proposal_id: str = field(default_factory=_proposal_id)

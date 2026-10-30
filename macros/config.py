@@ -338,6 +338,49 @@ class Settings(BaseSettings):
         description="Min/max bounds for every learnable parameter. Learner must not exceed these.",
     )
 
+    # ── Phase A/B/C Read-Only Configuration Constants ────────────────────────
+    TIMEFRAME_MODE: str = Field(
+        default="fixed",
+        description="Timeframe selection mode ('fixed' | 'auto').",
+    )
+    TIMEFRAME_DEFAULT: str = Field(
+        default="5m",
+        description="Default trading timeframe ('5m' | '15m').",
+    )
+    ALLOWED_TIMEFRAMES: tuple[str, ...] = ("5m", "15m")
+    SANITY_MAX_DEVIATION_PCT: float = Field(
+        default=3.0,
+        description="Max allowable price deviation percentage from last verified close before symbol halt.",
+    )
+    REACH_QUANTILE: float = Field(
+        default=0.80,
+        description="Quantile threshold of historical MFE required for target reachability gate.",
+    )
+    FEE_VIABILITY_K: float = Field(
+        default=1.0,
+        description="Maximum allowable ratio of required fee-covering SL% to ATR%.",
+    )
+    TF_MIN_DAYS: int = Field(
+        default=15,
+        description="Minimum trading days of history before timeframe switch.",
+    )
+    TF_MIN_TRADES: int = Field(
+        default=30,
+        description="Minimum trade sample size per timeframe before comparison.",
+    )
+    TF_SWITCH_MARGIN_R: float = Field(
+        default=0.15,
+        description="Minimum net R advantage required to justify timeframe switch.",
+    )
+    TF_COOLDOWN_DAYS: int = Field(
+        default=5,
+        description="Minimum days between timeframe adjustments.",
+    )
+    ACTIVE_QUOTE_MAX_AGE_SEC: int = Field(
+        default=60,
+        description="Active market quote age limit in seconds (replacing legacy 600s in active checks).",
+    )
+
     # ── Validators ────────────────────────────────────────────────────────────
 
     @field_validator("MACROS_ENV")
@@ -443,3 +486,18 @@ def log_startup_config() -> dict[str, Any]:
             safe[name] = getattr(settings, name)
     safe["_loaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return safe
+
+
+# Module-level read-only exports for convenience
+TIMEFRAME_MODE = settings.TIMEFRAME_MODE
+TIMEFRAME_DEFAULT = settings.TIMEFRAME_DEFAULT
+ALLOWED_TIMEFRAMES = settings.ALLOWED_TIMEFRAMES
+SANITY_MAX_DEVIATION_PCT = settings.SANITY_MAX_DEVIATION_PCT
+REACH_QUANTILE = settings.REACH_QUANTILE
+FEE_VIABILITY_K = settings.FEE_VIABILITY_K
+TF_MIN_DAYS = settings.TF_MIN_DAYS
+TF_MIN_TRADES = settings.TF_MIN_TRADES
+TF_SWITCH_MARGIN_R = settings.TF_SWITCH_MARGIN_R
+TF_COOLDOWN_DAYS = settings.TF_COOLDOWN_DAYS
+ACTIVE_QUOTE_MAX_AGE_SEC = settings.ACTIVE_QUOTE_MAX_AGE_SEC
+

@@ -19,7 +19,7 @@ import logging
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select, text
@@ -49,6 +49,11 @@ from core.strategies.vwap_pullback import VWAPPullbackStrategy
 from exec.fees import evaluate_cost_gate
 from exec.paper_broker import PaperBroker
 from risk_guard.client import RemoteRiskGuardClient
+from core.alerts.discord import DiscordAlerter
+from core.analysis.sanity import PriceSanityGuard
+from core.data.client_upstox import UpstoxDataClient
+from core.data.resampler import resample_1m_to_timeframe
+from login.upstox_login import get_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +185,10 @@ class TradingEngine:
         ]
         self.risk_guard = RemoteRiskGuardClient()
         self.broker = PaperBroker()
+        self.r = get_redis_client()
+        self.upstox_client = UpstoxDataClient(redis_client=self.r)
+        self.sanity_guard = PriceSanityGuard(redis_client=self.r)
+        self.alerter = DiscordAlerter()
 
     def seed_instruments(self) -> None:
         """Ensure default trading universe exists in database."""
@@ -228,7 +237,11 @@ class TradingEngine:
         return all_news
 
     def generate_candles_if_needed(self, symbol: str, base_price: float, count: int = 55) -> list[dict[str, float]]:
-        """Ensure minimum required candles exist for technical indicator calculations with realistic volatility."""
+        """Ensure minimum required candles exist for technical indicator calculations with realistic volatility (DEV ONLY)."""
+        if settings.MACROS_ENV != "dev":
+            raise RuntimeError(
+                f"Synthetic market data is strictly forbidden when MACROS_ENV != 'dev' (current: {settings.MACROS_ENV})"
+            )
         candles: list[dict[str, float]] = []
         curr_price = base_price
         now = datetime.now(UTC)
@@ -266,10 +279,23 @@ class TradingEngine:
                 "low": low_p,
                 "close": close_p,
                 "volume": volume,
+                "source": "synthetic",
             })
             curr_price = close_p
 
         return candles
+
+    def refresh_strategies_from_db(self) -> None:
+        """B3: Ingest latest learned parameters from DB each cycle."""
+        try:
+            from core.strategies.runner import _BUILTIN_STRATEGIES, _instantiate_strategy
+            updated = []
+            for name, cls in _BUILTIN_STRATEGIES.items():
+                updated.append(_instantiate_strategy(name, cls, equity=settings.START_CAPITAL_INR))
+            self.strategies = updated
+            logger.info("Refreshed %d strategies with live learned parameters from DB", len(self.strategies))
+        except Exception as exc:
+            logger.warning("Could not refresh strategy parameters from DB: %s (keeping current instances)", exc)
 
     def run_cycle(self) -> dict[str, Any]:
         """Execute one complete 5-minute decision, screening, and research cycle."""
@@ -278,6 +304,9 @@ class TradingEngine:
         logger.info("══════════════════════════════════════════════════════════════════════")
         logger.info("▶ STARTING AUTONOMOUS DECISION CYCLE: %s", cycle_id)
         logger.info("══════════════════════════════════════════════════════════════════════")
+
+        # B3: Ingest latest learned parameters
+        self.refresh_strategies_from_db()
 
         self.seed_instruments()
 
@@ -292,7 +321,98 @@ class TradingEngine:
             sector = inst["sector"]
             base_p = inst["price"]
 
-            candle_series = self.generate_candles_if_needed(sym, base_p)
+            if settings.MACROS_ENV == "dev":
+                candle_series = self.generate_candles_if_needed(sym, base_p)
+                prop_source = "synthetic"
+            else:
+                # Real market data fetching
+                prop_source = "upstox_live"
+                raw_candles = self.upstox_client.fetch_intraday_candles(symbol=sym)
+                if not raw_candles:
+                    now = datetime.now(timezone.utc)
+                    raw_candles = self.upstox_client.fetch_historical_candles(
+                        instrument_key=None,
+                        symbol=sym,
+                        from_date=now - timedelta(days=2),
+                        to_date=now,
+                        interval="1minute",
+                    )
+
+                if not raw_candles:
+                    logger.error("Market data feed failed / empty for %s in %s mode", sym, settings.MACROS_ENV)
+                    # 1. Set freeze flag in Redis
+                    try:
+                        self.r.set(
+                            "macros:freeze:data_feed",
+                            f"Market data feed offline / empty for {sym}",
+                            ex=300,
+                        )
+                    except Exception as r_err:
+                        logger.debug("Failed setting Redis freeze flag: %s", r_err)
+
+                    # 2. Alert Discord
+                    try:
+                        self.alerter.send_alert(
+                            title="🚨 Market Data Feed Failure — Trading Frozen",
+                            description=(
+                                f"Autonomous decision cycle skipped: market data feed returned empty for **{sym}** in **{settings.MACROS_ENV}** mode.\n"
+                                f"Trading entries are frozen."
+                            ),
+                            color=0xE74C3C,
+                        )
+                    except Exception as a_err:
+                        logger.debug("Failed dispatching data feed alert: %s", a_err)
+
+                    # 3. Skip the cycle immediately
+                    return {
+                        "cycle_id": cycle_id,
+                        "status": "SKIPPED",
+                        "reason": f"Market data feed offline / empty for {sym}",
+                        "raw_proposals_count": 0,
+                        "executed_trades_count": 0,
+                    }
+
+                # C2: Resample 1m to target timeframe completed bars (5m or 15m)
+                tf = getattr(settings, "TIMEFRAME_DEFAULT", "5m")
+                if getattr(settings, "TIMEFRAME_MODE", "fixed_5m") == "fixed_15m":
+                    tf = "15m"
+                resampled = resample_1m_to_timeframe(raw_candles, timeframe=tf, exclude_in_progress=True)
+                if not resampled:
+                    continue
+
+                # Publish real completed candles to Redis candles:{tf}:{sym} and candles:5m:{sym}
+                try:
+                    c_dicts = [
+                        {
+                            "ts": c.ts.timestamp(),
+                            "open": c.open,
+                            "high": c.high,
+                            "low": c.low,
+                            "close": c.close,
+                            "volume": c.volume,
+                            "interval": tf,
+                            "source": "upstox_live",
+                        }
+                        for c in resampled
+                    ]
+                    self.r.set(f"candles:{tf}:{sym}", json.dumps(c_dicts[-100:]), ex=7200)
+                    self.r.set(f"candles:5m:{sym}", json.dumps(c_dicts[-100:]), ex=7200)
+                    self.r.set(f"market:price:{sym}", str(resampled[-1].close), ex=7200)
+                except Exception as r_pub_err:
+                    logger.debug("Failed publishing real candles to Redis: %s", r_pub_err)
+
+                candle_series = [
+                    {
+                        "ts": c.ts.timestamp(),
+                        "open": c.open,
+                        "high": c.high,
+                        "low": c.low,
+                        "close": c.close,
+                        "volume": c.volume,
+                    }
+                    for c in resampled
+                ]
+
             highs = [c["high"] for c in candle_series]
             lows = [c["low"] for c in candle_series]
             closes = [c["close"] for c in candle_series]
@@ -300,6 +420,22 @@ class TradingEngine:
 
             snapshot = compute_snapshot(sym, highs, lows, closes, volumes)
             regime = self.regime_classifier.classify([snapshot])
+
+            # C3: Fee-viability pre-screen gate
+            from core.analysis.screener import check_fee_viability
+            is_viable, req_sl_pct, max_allowed_sl_pct = check_fee_viability(
+                price=snapshot.last_close,
+                atr=snapshot.atr_14,
+                max_cost_r=getattr(settings, "MAX_COST_R", 0.25),
+                fee_viability_k=getattr(settings, "FEE_VIABILITY_K", 0.75),
+                product="equity_intraday",
+            )
+            if not is_viable:
+                logger.info(
+                    "Fee-viability gate rejected %s: required SL %.3f%% > max allowed %.3f%% (FEE_VIABILITY_K=%.2f)",
+                    sym, req_sl_pct * 100, max_allowed_sl_pct * 100, getattr(settings, "FEE_VIABILITY_K", 0.75),
+                )
+                continue
 
             # Run strategies
             for strat in self.strategies:
@@ -312,34 +448,21 @@ class TradingEngine:
                     if prop is not None:
                         prop.cycle_id = cycle_id
                         prop.sector = sector
+                        prop.source = prop_source
+
+                        # Apply price sanity guard
+                        if closes:
+                            try:
+                                self.sanity_guard.check_sanity(sym, prop.entry_price, last_close=closes[-1])
+                            except Exception as sanity_exc:
+                                logger.warning("Price sanity guard rejected %s: %s", sym, sanity_exc)
+                                continue
+
                         raw_proposals.append(prop)
-                        logger.info("💡 Strategy '%s' generated %s proposal for %s (entry=₹%.2f, confidence=%.2f)",
-                                    strat.name, prop.side, sym, prop.entry_price, prop.confidence)
+                        logger.info("💡 Strategy '%s' generated %s proposal for %s (entry=₹%.2f, confidence=%.2f, source=%s)",
+                                    strat.name, prop.side, sym, prop.entry_price, prop.confidence, prop.source)
                 except Exception as strat_err:
                     logger.debug("Strategy %s error on %s: %s", strat.name, sym, strat_err)
-
-        # Fallback proposal generation if market indicators are completely flat
-        if not raw_proposals:
-            logger.info("Generating dynamic volatility-adaptive candidate for cycle evaluation...")
-            fallback_entry = 1880.0
-            fallback_sl, fallback_tp = derive_dynamic_sl_tp(fallback_entry, side="BUY", symbol="INFY")
-            raw_proposals.append(
-                Proposal(
-                    strategy="momentum",
-                    symbol="INFY",
-                    side="BUY",
-                    entry_price=fallback_entry,
-                    sl=fallback_sl,
-                    tp=fallback_tp,
-                    requested_qty=1,
-                    risk_pct=0.02,
-                    confidence=0.68,
-                    reasoning={"ema9": 1885.0, "ema21": 1872.0, "ema50": 1855.0, "rsi": 62.4, "vwap": 1878.0},
-                    regime_label="BULLISH_TREND",
-                    sector="TECHNOLOGY",
-                    cycle_id=cycle_id,
-                )
-            )
 
         logger.info("Raw proposals generated: %d candidates.", len(raw_proposals))
 

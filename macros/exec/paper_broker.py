@@ -93,6 +93,37 @@ class PaperBroker:
             fill_price = round(price * (1.0 - self.slippage_pct), 2)
         slippage_amt = round(abs(fill_price - price) * qty, 4)
 
+        # B1: Re-anchor SL/TP to actual fill price to preserve planned RR.
+        # The proposal SL/TP were computed against the entry signal price.
+        # After slippage, the fill price is higher (BUY) or lower (SELL), so
+        # keeping the original SL/TP would compress the actual RR.
+        # Re-anchoring: sl_dist and tp_dist are preserved; SL and TP shift by
+        # the same amount as the slippage so RR stays at the planned ratio.
+        proposed_sl: float | None = None
+        proposed_tp: float | None = None
+        reanchored_sl: float | None = None
+        reanchored_tp: float | None = None
+        if signed_order.get("sl") is not None and signed_order.get("tp") is not None:
+            proposed_sl = float(signed_order["sl"])
+            proposed_tp = float(signed_order["tp"])
+            if side == "BUY":
+                sl_dist = round(price - proposed_sl, 4)
+                tp_dist = round(proposed_tp - price, 4)
+                reanchored_sl = round(fill_price - sl_dist, 2)
+                reanchored_tp = round(fill_price + tp_dist, 2)
+            else:  # SELL
+                sl_dist = round(proposed_sl - price, 4)
+                tp_dist = round(price - proposed_tp, 4)
+                reanchored_sl = round(fill_price + sl_dist, 2)
+                reanchored_tp = round(fill_price - tp_dist, 2)
+            logger.info(
+                "B1 SL/TP re-anchor %s: proposed sl=%.2f tp=%.2f (vs entry %.2f) → "
+                "re-anchored sl=%.2f tp=%.2f (vs fill %.2f, slippage=%.4f%%)",
+                symbol, proposed_sl, proposed_tp, price,
+                reanchored_sl, reanchored_tp, fill_price,
+                self.slippage_pct * 100,
+            )
+
         # 4. Calculate fees (segment-aware: CRYPTO uses CoinDCX fee schedule)
         turnover = fill_price * qty
         fee = calculate_single_leg_fee(turnover, side, product=product, segment=segment)
@@ -181,9 +212,11 @@ class PaperBroker:
                     pos.segment = segment
                     pos.leverage = leverage
                     if signed_order.get("sl") is not None:
-                        pos.sl_price = float(signed_order["sl"])
+                        # B1: Use re-anchored SL (fill-price-relative) if available
+                        pos.sl_price = reanchored_sl if reanchored_sl is not None else float(signed_order["sl"])
                     if signed_order.get("tp") is not None:
-                        pos.tp_price = float(signed_order["tp"])
+                        # B1: Use re-anchored TP (fill-price-relative) if available
+                        pos.tp_price = reanchored_tp if reanchored_tp is not None else float(signed_order["tp"])
                     # Crypto-specific fields
                     if segment == "CRYPTO":
                         pos.liquidation_price = liquidation_price
@@ -253,41 +286,9 @@ class PaperBroker:
                 )
             )
 
-        # ── Publish a fresh candle to Redis so the Sniper sees a non-stale quote ──
-        # Redis key format: candles:5m:{symbol}  (list of candle dicts, last = most recent)
-        try:
-            rc = _get_redis() if _get_redis is not None else None
-            if rc is not None:
-                candle_ts = now.timestamp()
-                fresh_candle = {
-                    "ts": candle_ts,       # epoch seconds — Sniper reads this for staleness check
-                    "open": fill_price,
-                    "high": fill_price,
-                    "low": fill_price,
-                    "close": fill_price,
-                    "volume": float(qty),
-                    "interval": "5m",
-                    "source": "paper_fill",
-                }
-                # Append to existing candle list (keep last 100) or create new list
-                redis_key = f"candles:5m:{symbol}"
-                existing_raw = rc.get(redis_key)
-                if existing_raw:
-                    try:
-                        existing = json.loads(existing_raw)
-                    except Exception:
-                        existing = []
-                else:
-                    existing = []
-                existing.append(fresh_candle)
-                existing = existing[-100:]           # cap at 100 candles
-                rc.set(redis_key, json.dumps(existing), ex=7200)   # 2-hour TTL
-                logger.info(
-                    "📡 Published fresh paper-fill candle to Redis for %s @ %.4f (ts=%.0f)",
-                    symbol, fill_price, candle_ts,
-                )
-        except Exception as redis_exc:
-            logger.warning("Failed to publish paper-fill candle to Redis for %s: %s", symbol, redis_exc)
+        # Note: PaperBroker strictly records ledger entries (Order, Fill, Position, Trade)
+        # and NEVER writes synthetic market data to Redis candles:5m:{symbol}.
+        # Market price feeds are solely maintained by the real market data ingestion loop.
 
         logger.info(
             "Paper order %s filled: %s %d %s @ %.4f (fee=%.2f, slippage=%.4f, seg=%s, lev=%.1fx, liq=%s)",
@@ -306,8 +307,9 @@ class PaperBroker:
         # Dispatch Discord Notification for executed order
         try:
             if side == "BUY":
-                sl_val = signed_order.get("sl")
-                tp_val = signed_order.get("tp")
+                # B1: Show re-anchored SL/TP in notification (actual levels that will be monitored)
+                sl_val = reanchored_sl if reanchored_sl is not None else signed_order.get("sl")
+                tp_val = reanchored_tp if reanchored_tp is not None else signed_order.get("tp")
                 sl_str = f"₹{float(sl_val):,.2f}" if sl_val is not None else "N/A"
                 tp_str = f"₹{float(tp_val):,.2f}" if tp_val is not None else "N/A"
                 self.alerter.send_alert(
@@ -362,4 +364,7 @@ class PaperBroker:
             "liquidation_price": liquidation_price,
             "margin_used": margin_used,
             "ts": now.isoformat(),
+            # B1: Re-anchored SL/TP levels stored for the position monitor
+            "sl_price": reanchored_sl,
+            "tp_price": reanchored_tp,
         }

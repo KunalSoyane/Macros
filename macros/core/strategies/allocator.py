@@ -24,6 +24,14 @@ from datetime import UTC, datetime
 from core.strategies.proposal import AllocationResult, Proposal, RejectedProposal
 from core.strategies.sizing import check_sector_budget
 
+try:
+    from config import settings
+except ImportError:
+    try:
+        from macros.config import settings  # type: ignore[no-reuse-def]
+    except ImportError:
+        settings = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,6 +87,17 @@ class ProposalAllocator:
         for proposal in candidates:
             if len(selected) >= self.config.selected_per_cycle:
                 rejected.append(RejectedProposal(proposal=proposal, reason="quota_filled"))
+                continue
+
+            # ── Filter 0: Data source integrity ──────────────────────────────
+            _env = getattr(settings, "MACROS_ENV", "dev") if settings is not None else "dev"
+            if _env != "dev" and getattr(proposal, "source", "upstox_live") == "synthetic":
+                logger.warning(
+                    "Rejecting proposal %s: synthetic data source is forbidden in %s mode",
+                    proposal.proposal_id,
+                    _env,
+                )
+                rejected.append(RejectedProposal(proposal=proposal, reason="synthetic_data_forbidden"))
                 continue
 
             # ── Filter 1: edge_below_cost ─────────────────────────────────────
