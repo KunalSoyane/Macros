@@ -1,0 +1,13 @@
+# Root .gitignore
+.env
+.env.*
+*.secret
+macros/.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.coverage.*
+*.log

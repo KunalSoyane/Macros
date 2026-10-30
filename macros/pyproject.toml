@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "macros"
+version = "0.1.0"
+description = "Macros — multi-agent paper trading system"
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+    # Web / API
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.32.1",
+    "jinja2==3.1.4",
+    "python-multipart==0.0.12",
+    "itsdangerous==2.2.0",
+
+    # Config
+    "pydantic==2.10.3",
+    "pydantic-settings==2.7.0",
+    "python-dotenv==1.0.1",
+
+    # Database
+    "sqlalchemy==2.0.36",
+    "alembic==1.14.0",
+    "psycopg[binary]==3.2.3",
+
+    # Cache
+    "redis==5.2.1",
+
+    # HTTP
+    "httpx==0.28.1",
+    "tenacity==9.0.0",
+
+    # Data
+    "pandas==2.2.3",
+    "numpy==2.2.0",
+
+    # Security / auth
+    "argon2-cffi==23.1.0",
+    "pyotp==2.9.0",
+
+    # LLM / JSON
+    "google-generativeai==0.8.3",
+]
+
+[project.optional-dependencies]
+login = [
+    "selenium==4.27.1",
+    "webdriver-manager==4.0.2",
+]
+kronos = [
+    "torch==2.5.1",
+    "einops==0.8.1",
+    "huggingface-hub>=0.28.0",
+    "safetensors>=0.4.5",
+    "transformers==4.47.1",
+    "accelerate==1.2.1",
+]
+dev = [
+    "pytest==8.3.4",
+    "pytest-asyncio==0.25.0",
+    "pytest-cov==6.0.0",
+    "hypothesis==6.122.3",
+    "ruff==0.8.4",
+    "mypy==1.13.0",
+    "pip-audit==2.7.3",
+    "types-redis==4.6.0.20241004",
+]
+
+# ─── Ruff (linter + formatter) ────────────────────────────────────────────────
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "UP",  # pyupgrade
+    "S",   # flake8-bandit (security)
+    "B",   # flake8-bugbear
+    "C4",  # flake8-comprehensions
+    "T20", # flake8-print
+]
+ignore = [
+    "S101", # assert used in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "T20"]
+
+# ─── mypy ─────────────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]
+
+# ─── pytest ───────────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "--cov=core --cov=risk_guard --cov=exec --cov=dashboard --cov=login --cov=kronos --cov-report=term-missing"
+
+# ─── hatch build ──────────────────────────────────────────────────────────────
+[tool.hatch.build.targets.wheel]
+packages = ["core", "risk_guard", "exec", "dashboard", "login", "kronos"]

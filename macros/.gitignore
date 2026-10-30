@@ -1,0 +1,57 @@
+# ─── Secrets and env files ────────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+*.secret
+
+# ─── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+ENV/
+*.pyc
+
+# ─── Type checking / linting ─────────────────────────────────────────────────
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.lcov
+
+# ─── IDE ──────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ─── Docker ───────────────────────────────────────────────────────────────────
+*.tar
+
+# ─── OS ───────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ─── Model weights (downloaded at runtime) ───────────────────────────────────
+*.bin
+*.pt
+*.safetensors
+*.onnx
+
+# ─── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+logs/

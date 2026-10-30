@@ -1,0 +1,283 @@
+# Profiles:
+#   core   — core trading engine, risk-guard, exec, dashboard
+#   login  — upstox headless login container (run on demand)
+#   kronos — optional ML signal (CPU/RAM heavy)
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  config_vol:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${CONFIG_HOST_PATH:-./config}
+
+services:
+
+  # ── Postgres ────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    profiles: [core]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    user: "70:70"          # postgres uid on alpine
+    environment:
+      POSTGRES_USER: macros
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: macros
+      TZ: Asia/Kolkata
+      PGTZ: Asia/Kolkata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    # No ports published to host — Postgres stays private
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U macros -d macros"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── Redis ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    profiles: [core]
+    restart: unless-stopped
+    user: "999:999"        # redis uid on alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      TZ: Asia/Kolkata
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --save 60 1
+      --loglevel warning
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    # No ports published to host
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # ── macros-core ─────────────────────────────────────────────────────────────
+  macros-core:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      RISK_SIGNING_KEY: ""
+      RISK_GUARD_URL: http://risk-guard:8000
+      START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
+      DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
+      EQUITY_FLOOR_INR: ${EQUITY_FLOOR_INR:-8000.0}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      COINDCX_API_KEY: ${COINDCX_API_KEY}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      FREELLM_API_KEY: ${FREELLM_API_KEY}
+      FREELLM_BASE_URL: ${FREELLM_BASE_URL:-http://host.docker.internal:3001/v1}
+      FREELLM_MODEL: ${FREELLM_MODEL:-auto}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - config_vol:/app/config:ro     # read-only config mount
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      risk-guard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "core.health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── risk-guard ───────────────────────────────────────────────────────────────
+  risk-guard:
+    build:
+      context: .
+      dockerfile: risk_guard/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      RISK_SIGNING_KEY: ${RISK_SIGNING_KEY}
+      START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
+      DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
+      EQUITY_FLOOR_INR: ${EQUITY_FLOOR_INR:-8000.0}
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "risk_guard.health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── macros-exec ──────────────────────────────────────────────────────────────
+  macros-exec:
+    build:
+      context: .
+      dockerfile: exec/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      RISK_SIGNING_KEY: ${RISK_SIGNING_KEY}
+      START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
+      DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
+      EQUITY_FLOOR_INR: ${EQUITY_FLOOR_INR:-8000.0}
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      risk-guard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "exec.health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── dashboard ─────────────────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
+      DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
+      EQUITY_FLOOR_INR: ${EQUITY_FLOOR_INR:-8000.0}
+      DASHBOARD_PASSWORD_HASH: ${DASHBOARD_PASSWORD_HASH}
+      SESSION_SECRET: ${SESSION_SECRET}
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    ports:
+      # Bound to localhost only — never accessible from LAN
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      risk-guard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ── upstox-login (on-demand) ─────────────────────────────────────────────────
+  upstox-login:
+    build:
+      context: .
+      dockerfile: login/Dockerfile
+    profiles: [login]
+    restart: "no"         # run once manually each morning
+    user: "1000:1000"
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_MOBILE: ${UPSTOX_MOBILE}
+      UPSTOX_PIN: ${UPSTOX_PIN}
+      UPSTOX_TOTP_SECRET: ${UPSTOX_TOTP_SECRET}
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ── kronos (optional ML signal) ──────────────────────────────────────────────
+  kronos:
+    build:
+      context: .
+      dockerfile: kronos/Dockerfile
+    profiles: [kronos]
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      KRONOS_MODEL_ID: ${KRONOS_MODEL_ID:-NeoQuasar/Kronos-mini}
+      KRONOS_MODEL_REVISION: ${KRONOS_MODEL_REVISION:-v1.0.0}
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    mem_limit: 3g
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      risk-guard:
+        condition: service_healthy

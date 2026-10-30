@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Macros Trading Desk{% endblock %}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-base: #0B0F19;
+            --bg-surface: #111827;
+            --bg-card: #1F2937;
+            --border: #374151;
+            --text-main: #F9FAFB;
+            --text-muted: #9CA3AF;
+            --primary: #3B82F6;
+            --accent-green: #10B981;
+            --accent-red: #EF4444;
+            --accent-amber: #F59E0B;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background-color: var(--bg-base);
+            color: var(--text-main);
+            line-height: 1.5;
+            min-height: 100vh;
+        }
+        header {
+            background-color: var(--bg-surface);
+            border-bottom: 1px solid var(--border);
+            padding: 0.75rem 1.5rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            font-weight: 700;
+            font-size: 1.25rem;
+            letter-spacing: -0.025em;
+        }
+        .badge {
+            font-size: 0.75rem;
+            padding: 0.2rem 0.5rem;
+            border-radius: 9999px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+        .badge-paper { background: #3B82F622; color: #60A5FA; border: 1px solid #3B82F644; }
+        .badge-active { background: #10B98122; color: #34D399; border: 1px solid #10B98144; }
+        .badge-paused { background: #F59E0B22; color: #FBBF24; border: 1px solid #F59E0B44; }
+        .badge-panic { background: #EF444422; color: #F87171; border: 1px solid #EF444444; }
+        nav { display: flex; align-items: center; gap: 1rem; }
+        select.page-select {
+            background: var(--bg-card);
+            color: var(--text-main);
+            border: 1px solid var(--border);
+            padding: 0.4rem 0.8rem;
+            border-radius: 0.375rem;
+            font-size: 0.875rem;
+            cursor: pointer;
+            outline: none;
+        }
+        main { padding: 1.5rem; max-width: 1400px; margin: 0 auto; }
+        .card {
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            border-radius: 0.5rem;
+            padding: 1.25rem;
+            margin-bottom: 1.25rem;
+        }
+        .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+        .stat-label { font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; }
+        .stat-value { font-size: 1.5rem; font-weight: 700; margin-top: 0.25rem; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.875rem;
+            margin-top: 0.75rem;
+        }
+        th, td {
+            padding: 0.6rem 0.8rem;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+        }
+        th { color: var(--text-muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+        .btn {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 0.5rem 1rem;
+            border-radius: 0.375rem;
+            font-weight: 600;
+            cursor: pointer;
+            font-size: 0.875rem;
+        }
+        .btn-danger { background: var(--accent-red); }
+        .btn-warning { background: var(--accent-amber); color: #111; }
+        .btn:hover { opacity: 0.9; }
+        .logs-box {
+            background: #000;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.8rem;
+            padding: 1rem;
+            border-radius: 0.375rem;
+            height: 400px;
+            overflow-y: auto;
+            border: 1px solid var(--border);
+        }
+    </style>
+    {% block head %}{% endblock %}
+</head>
+<body>
+    <header>
+        <div class="brand">
+            <span>🛡️ Macros</span>
+            <span class="badge badge-paper">{{ system.environment | default("paper") }}</span>
+            <span class="badge badge-{{ system.state.lower() | default('active') }}">{{ system.state | default("ACTIVE") }}</span>
+        </div>
+        <nav>
+            <label for="pageNav" style="font-size: 0.85rem; color: var(--text-muted);">View:</label>
+            <select id="pageNav" class="page-select" onchange="window.location.href='/?tab=' + this.value">
+                <option value="status" {% if current_tab == 'status' %}selected{% endif %}>Status & Summary</option>
+                <option value="today" {% if current_tab == 'today' %}selected{% endif %}>Today's Plan</option>
+                <option value="positions" {% if current_tab == 'positions' %}selected{% endif %}>Positions</option>
+                <option value="pnl" {% if current_tab == 'pnl' %}selected{% endif %}>PnL & Metrics</option>
+                <option value="history" {% if current_tab == 'history' %}selected{% endif %}>Trade History</option>
+                <option value="ai" {% if current_tab == 'ai' %}selected{% endif %}>AI Analytics & Critique</option>
+                <option value="risk" {% if current_tab == 'risk' %}selected{% endif %}>Risk Matrix</option>
+                <option value="health" {% if current_tab == 'health' %}selected{% endif %}>Service Health</option>
+                <option value="broker" {% if current_tab == 'broker' %}selected{% endif %}>Broker Audit</option>
+                <option value="strategies" {% if current_tab == 'strategies' %}selected{% endif %}>Strategies</option>
+                <option value="learning" {% if current_tab == 'learning' %}selected{% endif %}>Learning Changes</option>
+                <option value="logs" {% if current_tab == 'logs' %}selected{% endif %}>Logs</option>
+                <option value="controls" {% if current_tab == 'controls' %}selected{% endif %}>Controls</option>
+            </select>
+            <a href="/logout" style="color: var(--text-muted); font-size: 0.85rem; text-decoration: none; margin-left: 1rem;">Logout</a>
+        </nav>
+    </header>
+    <main>
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

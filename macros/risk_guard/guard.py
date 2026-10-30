@@ -1,0 +1,251 @@
+"""
+risk_guard/guard.py — Central Risk Guard orchestrator.
+
+Integrates:
+- Kill switch check (blocks entries, permits exits)
+- Compliance rules (rate limit, tick sizes, product constraints)
+- Risk caps & Shrink-before-block position sizing
+- HMAC-SHA256 order signing
+- Decision persistence
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from typing import Any
+
+import redis
+
+from core.data.db import get_db_session
+from core.data.models import Decision
+from login.upstox_login import get_redis_client
+from risk_guard.caps import CapBreachError, RiskCapsValidator
+from risk_guard.compliance import ComplianceError, ComplianceValidator
+from risk_guard.killswitch import KillSwitchMonitor
+from risk_guard.shrink import shrink_proposal_size
+from risk_guard.signer import build_signed_order
+
+logger = logging.getLogger(__name__)
+
+
+class RiskGuard:
+    """Evaluates strategy proposals, applies shrink-before-block, and signs valid orders."""
+
+    def __init__(self, redis_client: redis.Redis | None = None) -> None:
+        self.r = redis_client or get_redis_client()
+        self.caps = RiskCapsValidator()
+        self.shrink = shrink_proposal_size
+        self.compliance = ComplianceValidator()
+        self.killswitch = KillSwitchMonitor(redis_client=self.r)
+
+    def process_proposal(
+        self,
+        proposal: dict[str, Any],
+        current_equity: float,
+        current_daily_pnl: float,
+        current_open_positions: int,
+        available_cash: float,
+        open_positions_notional: float = 0.0,
+        open_positions_used_margin: float = 0.0,
+    ) -> tuple[Decision, dict[str, Any] | None]:
+        """
+        Evaluate a trade proposal.
+        Returns:
+          (Decision, signed_order_dict | None)
+        """
+        proposal_id = str(proposal.get("proposal_id", uuid.uuid4().hex[:16]))
+        symbol = str(proposal.get("symbol", ""))
+        strategy = str(proposal.get("strategy", "unknown"))
+        side = str(proposal.get("side", "BUY")).upper()
+        requested_qty = int(proposal.get("qty", 0))
+        price = float(proposal.get("price", 0.0))
+        sl = float(proposal.get("sl", 0.0))
+        product = str(proposal.get("product", "MIS")).upper()
+        segment = str(proposal.get("segment", "EQUITY")).upper()
+        leverage = float(proposal.get("leverage", 1.0))
+        order_type = str(proposal.get("order_type", "MARKET")).upper()
+        is_exit = bool(proposal.get("is_exit", False))
+
+        # ── 1. Kill Switch Check ───────────────────────────────────────────────
+        frozen, freeze_reason = self.killswitch.evaluate_state(current_equity, current_daily_pnl)
+        if frozen and not is_exit:
+            reason = f"Entry rejected: Trading frozen ({freeze_reason})"
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=reason,
+            )
+            return decision, None
+
+        # ── 2. Compliance Checks ───────────────────────────────────────────────
+        try:
+            self.compliance.check_rate_limit()
+            if price > 0:
+                self.compliance.validate_tick_size(price)
+            self.compliance.validate_product_side(side, product)  # Phase 9: CNC short gate
+            self.compliance.validate_leverage(leverage, segment=segment, product=product)
+        except ComplianceError as exc:
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=f"Compliance check failed: {exc}",
+            )
+            return decision, None
+
+        # ── 3. Exit Orders Bypass Position Caps & Shrink ──────────────────────
+        if is_exit:
+            order_dict = {
+                "order_id": f"ord_{uuid.uuid4().hex[:12]}",
+                "symbol": symbol,
+                "side": side,
+                "qty": requested_qty,
+                "price": price,
+                "order_type": order_type,
+                "product": product,
+                "segment": segment,
+                "leverage": leverage,
+                "ts": int(time.time()),
+            }
+            signed_order = build_signed_order(order_dict)
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="APPROVED",
+                requested_qty=requested_qty,
+                approved_qty=requested_qty,
+                reason="Exit order approved",
+            )
+            return decision, signed_order
+
+        # ── 4. Open Positions Cap Check ───────────────────────────────────────
+        try:
+            self.caps.check_open_positions_limit(current_open_positions)
+        except CapBreachError as exc:
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=str(exc),
+            )
+            return decision, None
+
+        # ── 4b. Account-Wide Exposure Check (P2) ─────────────────────────────
+        # Margin constraint:  Σ(notional_i / leverage_i)  ≤ equity
+        # Gross leverage:     Σ(notional_i)               ≤ MAX_LEVERAGE × equity
+        new_notional = float(requested_qty) * price
+        new_margin = new_notional / max(1.0, leverage)
+        try:
+            self.caps.check_account_exposure(
+                existing_notional=open_positions_notional,
+                existing_margin=open_positions_used_margin,
+                new_notional=new_notional,
+                new_margin=new_margin,
+                equity=current_equity,
+            )
+        except CapBreachError as exc:
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=str(exc),
+            )
+            return decision, None
+
+        # ── 5. Shrink-Before-Block Position Sizing ───────────────────────────
+        max_risk_amount = self.caps.get_max_allowed_risk_amount(current_equity)
+        verdict, approved_qty, shrink_reason = self.shrink(
+            requested_qty=requested_qty,
+            price=price,
+            sl=sl,
+            max_risk_amount=max_risk_amount,
+            available_capital=available_cash,
+            lot_size=1,
+            leverage=leverage,
+        )
+
+        if verdict == "REJECTED":
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=shrink_reason,
+            )
+            return decision, None
+
+        # ── 6. Build and Sign Order ───────────────────────────────────────────
+        order_dict = {
+            "order_id": f"ord_{uuid.uuid4().hex[:12]}",
+            "symbol": symbol,
+            "side": side,
+            "qty": approved_qty,
+            "price": price,
+            "order_type": order_type,
+            "product": product,
+            "segment": segment,
+            "leverage": leverage,
+            "sl": proposal.get("sl"),
+            "tp": proposal.get("tp"),
+            "ts": int(time.time()),
+        }
+        signed_order = build_signed_order(order_dict)
+
+        decision = self._record_decision(
+            proposal_id=proposal_id,
+            symbol=symbol,
+            strategy=strategy,
+            verdict=verdict,
+            requested_qty=requested_qty,
+            approved_qty=approved_qty,
+            shrink_applied=(verdict == "SHRUNK"),
+            reason=shrink_reason,
+        )
+
+        return decision, signed_order
+
+    def _record_decision(
+        self,
+        proposal_id: str,
+        symbol: str,
+        strategy: str,
+        verdict: str,
+        requested_qty: int,
+        approved_qty: int,
+        shrink_applied: bool = False,
+        reason: str | None = None,
+    ) -> Decision:
+        decision = Decision(
+            proposal_id=proposal_id,
+            symbol=symbol,
+            strategy=strategy,
+            verdict=verdict,
+            requested_qty=requested_qty,
+            approved_qty=approved_qty,
+            shrink_applied=shrink_applied,
+            reason=reason,
+        )
+        try:
+            with get_db_session() as session:
+                session.add(decision)
+        except Exception as exc:
+            logger.debug("Could not record decision in DB (offline/test mode): %s", exc)
+        return decision

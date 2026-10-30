@@ -1,0 +1,16 @@
+//@version=5
+strategy("Bollinger Bands Breakout", overlay=true)
+
+bb_len = input.int(20, title="BB Length")
+bb_mult = input.float(2.0, title="BB Multiplier")
+
+bb = ta.bb(close, bb_len, bb_mult)
+
+long_condition = close > bb_upper
+exit_condition = close < bb_basis
+
+if long_condition
+    strategy.entry("BB_Breakout", strategy.long)
+
+if exit_condition
+    strategy.close("BB_Breakout")

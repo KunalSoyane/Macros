@@ -1,0 +1,17 @@
+//@version=5
+strategy("RSI Mean Reversion", overlay=false)
+
+rsi_len = input.int(14, title="RSI Length")
+oversold = input.int(30, title="Oversold Threshold")
+overbought = input.int(70, title="Overbought Threshold")
+
+rsi_val = ta.rsi(close, rsi_len)
+
+long_condition = rsi_val < oversold
+exit_condition = rsi_val > overbought
+
+if long_condition
+    strategy.entry("RSI_Long", strategy.long)
+
+if exit_condition
+    strategy.close("RSI_Long")

@@ -1,0 +1,500 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard — Macros{% endblock %}
+
+{% block content %}
+<!-- Hidden CSRF Token for JavaScript / Fetch -->
+<input type="hidden" id="csrfToken" value="{{ csrf_token }}">
+
+{% if current_tab == 'status' %}
+    <div class="grid-4">
+        <div class="card">
+            <div class="stat-label">Current Equity</div>
+            <div class="stat-value">₹{{ system.current_equity }}</div>
+            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Start: ₹{{ system.start_capital }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Daily Realized PnL</div>
+            <div class="stat-value" style="color: {% if system.daily_realized_pnl >= 0 %}var(--accent-green){% else %}var(--accent-red){% endif %};">
+                ₹{{ system.daily_realized_pnl }}
+            </div>
+            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Limit: ₹{{ system.daily_loss_limit }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Unrealized PnL</div>
+            <div class="stat-value" style="color: {% if system.unrealized_pnl >= 0 %}var(--accent-green){% else %}var(--accent-red){% endif %};">
+                ₹{{ system.unrealized_pnl }}
+            </div>
+            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Open: {{ system.open_positions_count }} / {{ system.max_positions }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Equity Floor</div>
+            <div class="stat-value">₹{{ system.equity_floor }}</div>
+            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Cutoff: {{ system.entry_cutoff }} IST</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3>System Overview</h3>
+        <p style="color: var(--text-muted); font-size: 0.875rem; margin-top: 0.5rem;">
+            State: <strong>{{ system.state }}</strong> |
+            Environment: <strong>{{ system.environment }}</strong> |
+            Leverage Cap: <strong>{{ system.max_leverage }}x</strong> |
+            Open Positions: <strong>{{ system.open_positions_count }}</strong>
+        </p>
+    </div>
+
+{% elif current_tab == 'today' %}
+    <div class="card">
+        <h3>Today's Shortlisted Proposals</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Symbol</th>
+                    <th>Strategy</th>
+                    <th>Side</th>
+                    <th>Entry</th>
+                    <th>SL</th>
+                    <th>TP</th>
+                    <th>Conf</th>
+                    <th>Regime</th>
+                    <th>Sector</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for p in todays_plan %}
+                <tr>
+                    <td><strong>{{ p.symbol }}</strong></td>
+                    <td>{{ p.strategy }}</td>
+                    <td style="color: {% if p.side == 'BUY' %}var(--accent-green){% else %}var(--accent-red){% endif %}; font-weight: 600;">{{ p.side }}</td>
+                    <td>₹{{ p.entry_price }}</td>
+                    <td>₹{{ p.sl }}</td>
+                    <td>₹{{ p.tp }}</td>
+                    <td>{{ (p.confidence * 100) | round(1) }}%</td>
+                    <td>{{ p.regime_label }}</td>
+                    <td>{{ p.sector }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No proposals recorded yet today.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'positions' %}
+    <div class="card">
+        <h3>Open Positions ({{ positions | length }})</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Qty</th>
+                    <th>Entry</th>
+                    <th>Current</th>
+                    <th>SL</th>
+                    <th>TP</th>
+                    <th>Unrealized PnL</th>
+                    <th>Entry Time</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for pos in positions %}
+                <tr>
+                    <td><strong>{{ pos.symbol }}</strong></td>
+                    <td style="color: {% if pos.side == 'BUY' %}var(--accent-green){% else %}var(--accent-red){% endif %}; font-weight: 600;">{{ pos.side }}</td>
+                    <td>{{ pos.qty }}</td>
+                    <td>₹{{ pos.entry_price }}</td>
+                    <td>₹{{ pos.current_price }}</td>
+                    <td>₹{{ pos.sl }}</td>
+                    <td>₹{{ pos.tp }}</td>
+                    <td style="color: {% if pos.unrealized_pnl >= 0 %}var(--accent-green){% else %}var(--accent-red){% endif %}; font-weight: 600;">
+                        ₹{{ pos.unrealized_pnl }}
+                    </td>
+                    <td>{{ pos.entry_time }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No open positions.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'pnl' %}
+    <div class="grid-4">
+        <div class="card">
+            <div class="stat-label">Net Realized PnL</div>
+            <div class="stat-value">₹{{ pnl.realized_pnl_net }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Total Fees Paid</div>
+            <div class="stat-value">₹{{ pnl.total_fees }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Win Rate</div>
+            <div class="stat-value">{{ pnl.win_rate_pct }}%</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Closed Trades</div>
+            <div class="stat-value">{{ pnl.total_closed_trades }}</div>
+        </div>
+    </div>
+
+{% elif current_tab == 'history' %}
+    <div class="card">
+        <h3>Closed Trades History</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Qty</th>
+                    <th>Entry</th>
+                    <th>Exit</th>
+                    <th>Realized PnL</th>
+                    <th>Exit Reason</th>
+                    <th>Exit Time</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for t in history %}
+                <tr>
+                    <td><strong>{{ t.symbol }}</strong></td>
+                    <td>{{ t.side }}</td>
+                    <td>{{ t.qty }}</td>
+                    <td>₹{{ t.entry_price }}</td>
+                    <td>₹{{ t.exit_price }}</td>
+                    <td style="color: {% if t.realized_pnl >= 0 %}var(--accent-green){% else %}var(--accent-red){% endif %}; font-weight: 600;">
+                        ₹{{ t.realized_pnl }}
+                    </td>
+                    <td>{{ t.exit_reason }}</td>
+                    <td>{{ t.exit_time }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No historical trades yet.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'ai' %}
+    <div class="card">
+        <h3>AI Research & Devil's Advocate Critique</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Symbol</th>
+                    <th>Sentiment</th>
+                    <th>Base Conf</th>
+                    <th>Adj Conf</th>
+                    <th>Conflict</th>
+                    <th>Blackout</th>
+                    <th>Provider</th>
+                    <th>Objections</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for a in ai_analytics %}
+                <tr>
+                    <td><strong>{{ a.symbol }}</strong></td>
+                    <td style="font-weight: 600; color: {% if a.sentiment_score > 0 %}var(--accent-green){% elif a.sentiment_score < 0 %}var(--accent-red){% else %}var(--text-muted){% endif %};">
+                        {{ a.sentiment_score }}
+                    </td>
+                    <td>{{ (a.base_confidence * 100) | round(1) }}%</td>
+                    <td><strong>{{ (a.adjusted_confidence * 100) | round(1) }}%</strong></td>
+                    <td>{% if a.source_conflict %}⚠️ Yes{% else %}No{% endif %}</td>
+                    <td>{% if a.in_no_trade_window %}🚫 Blackout{% else %}Clear{% endif %}</td>
+                    <td><span class="badge badge-paper">{{ a.llm_provider }}</span></td>
+                    <td style="font-size: 0.8rem; color: var(--text-muted);">
+                        {% for obj in a.objections %}
+                        • {{ obj }}<br>
+                        {% endfor %}
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No AI research records found.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'risk' %}
+    <div class="card">
+        <h3>Sector Risk Matrix (Max {{ risk.sector_risk_budget_pct }}% per Sector = ₹{{ risk.max_sector_budget_inr }})</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Sector</th>
+                    <th>Current Risk</th>
+                    <th>Budget Limit</th>
+                    <th>Utilization</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for s in risk.sector_exposures %}
+                <tr>
+                    <td><strong>{{ s.sector }}</strong></td>
+                    <td>₹{{ s.current_risk_inr }}</td>
+                    <td>₹{{ s.budget_limit_inr }}</td>
+                    <td>{{ s.utilization_pct }}%</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="4" style="text-align: center; color: var(--text-muted);">All sector budgets currently at 0% utilization.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'health' %}
+    <div class="grid-4">
+        <div class="card">
+            <div class="stat-label">PostgreSQL Database</div>
+            <div class="stat-value" style="color: var(--accent-green);">{{ health.postgres }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Redis Cache & Pub/Sub</div>
+            <div class="stat-value" style="color: var(--accent-green);">{{ health.redis }}</div>
+        </div>
+        <div class="card">
+            <div class="stat-label">Trading Engine</div>
+            <div class="stat-value">{{ health.environment }}</div>
+        </div>
+    </div>
+
+{% elif current_tab == 'broker' %}
+    <div class="card">
+        <h3>Broker Orders Audit Trail</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Order ID</th>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Qty</th>
+                    <th>Status</th>
+                    <th>Fill Price</th>
+                    <th>Timestamp</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for o in broker_audit %}
+                <tr>
+                    <td><code>{{ o.order_id }}</code></td>
+                    <td><strong>{{ o.symbol }}</strong></td>
+                    <td>{{ o.side }}</td>
+                    <td>{{ o.qty }}</td>
+                    <td><span class="badge badge-active">{{ o.status }}</span></td>
+                    <td>₹{{ o.avg_fill_price }}</td>
+                    <td>{{ o.ts }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No orders recorded in audit trail.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'strategies' %}
+    <div class="card">
+        <h3>Active Strategy Plugins</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Version</th>
+                    <th>Weight</th>
+                    <th>Status</th>
+                    <th>Parameters</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for st in strategies %}
+                <tr>
+                    <td><strong>{{ st.name }}</strong></td>
+                    <td>{{ st.version }}</td>
+                    <td>{{ st.weight }}</td>
+                    <td>
+                        {% if st.enabled %}
+                        <span class="badge badge-active">Enabled</span>
+                        {% else %}
+                        <span class="badge badge-paused">Disabled</span>
+                        {% endif %}
+                    </td>
+                    <td><code>{{ st.params }}</code></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card" style="margin-top: 1.5rem;">
+        <h3>Backtest Runs & Walk-Forward Performance</h3>
+        {% if backtests %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Strategy</th>
+                    <th>Symbol / TF</th>
+                    <th>Net P&L</th>
+                    <th>Trades</th>
+                    <th>Win Rate</th>
+                    <th>Profit Factor</th>
+                    <th>Max DD %</th>
+                    <th>Sharpe</th>
+                    <th>Walk-Forward Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for bt in backtests %}
+                <tr>
+                    <td><strong>{{ bt.strategy_name }}</strong> (v{{ bt.strategy_version }})</td>
+                    <td><span class="badge badge-active">{{ bt.symbol }}</span> {{ bt.timeframe }}</td>
+                    <td class="{% if bt.net_pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">
+                        ₹{{ bt.net_pnl }}
+                    </td>
+                    <td>{{ bt.total_trades }}</td>
+                    <td>{{ (bt.win_rate * 100) | round(1) }}%</td>
+                    <td>{{ bt.profit_factor }}</td>
+                    <td class="pnl-negative">{{ bt.max_drawdown_pct }}%</td>
+                    <td>{{ bt.sharpe_ratio }}</td>
+                    <td>
+                        {% if bt.walk_forward_metrics and bt.walk_forward_metrics.status == 'ROBUST' %}
+                        <span class="badge badge-active">ROBUST (WFE: {{ bt.walk_forward_metrics.avg_wfe }})</span>
+                        {% elif bt.walk_forward_metrics and bt.walk_forward_metrics.status == 'MODERATE' %}
+                        <span class="badge badge-paused">MODERATE (WFE: {{ bt.walk_forward_metrics.avg_wfe }})</span>
+                        {% elif bt.walk_forward_metrics and bt.walk_forward_metrics.status == 'OVERFIT' %}
+                        <span class="badge badge-panic">OVERFIT</span>
+                        {% else %}
+                        <span class="badge badge-paused">COMPLETED</span>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p style="color: var(--text-muted); font-size: 0.9rem;">No backtest runs recorded yet. Run backtest runner or execute test suite to generate runs.</p>
+        {% endif %}
+    </div>
+
+{% elif current_tab == 'learning' %}
+    <div class="card">
+        <h3>Self-Tuning Learning Changes & Rollbacks</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Version</th>
+                    <th>Status</th>
+                    <th>Parameter</th>
+                    <th>Scope</th>
+                    <th>Old Value</th>
+                    <th>New Value</th>
+                    <th>Step</th>
+                    <th>Reason</th>
+                    <th>Timestamp</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for l in learning %}
+                <tr>
+                    <td><strong>v{{ l.version or 1 }}</strong></td>
+                    <td>
+                        {% if l.status == 'ROLLED_BACK' %}
+                        <span class="badge badge-panic">ROLLED_BACK</span>
+                        {% elif l.status == 'REJECTED_BOUNDS' %}
+                        <span class="badge badge-paused">REJECTED</span>
+                        {% else %}
+                        <span class="badge badge-active">APPLIED</span>
+                        {% endif %}
+                    </td>
+                    <td><code>{{ l.param }}</code></td>
+                    <td><span class="badge badge-paused">{{ l.param_scope or 'global' }}</span></td>
+                    <td>{{ l.old_val }}</td>
+                    <td><strong>{{ l.new_val }}</strong></td>
+                    <td>{{ l.step_size or 0.0 }}</td>
+                    <td>{{ l.reason }}</td>
+                    <td style="color: var(--text-muted); font-size: 0.85rem;">{{ l.timestamp }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+{% elif current_tab == 'logs' %}
+    <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+            <h3>System Logs (Logs Tab Only)</h3>
+            <div>
+                <select class="page-select" onchange="window.location.href='/?tab=logs&lvl=' + this.value">
+                    <option value="">All Levels</option>
+                    <option value="INFO" {% if selected_level == 'INFO' %}selected{% endif %}>INFO</option>
+                    <option value="WARNING" {% if selected_level == 'WARNING' %}selected{% endif %}>WARNING</option>
+                    <option value="ERROR" {% if selected_level == 'ERROR' %}selected{% endif %}>ERROR</option>
+                </select>
+            </div>
+        </div>
+        <div class="logs-box">
+            {% for log in logs %}
+            <div style="margin-bottom: 0.25rem;">
+                <span style="color: #6B7280;">{{ log.ts }}</span>
+                <span style="color: {% if log.lvl == 'ERROR' %}#F87171{% elif log.lvl == 'WARNING' %}#FBBF24{% else %}#60A5FA{% endif %}; font-weight: 600;">[{{ log.lvl }}]</span>
+                <span style="color: #34D399;">[{{ log.svc }}]</span>
+                <span>{{ log.msg }}</span>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+
+{% elif current_tab == 'controls' %}
+    <div class="card" style="max-width: 600px;">
+        <h3>Emergency & Operational Controls</h3>
+        <p style="color: var(--text-muted); font-size: 0.875rem; margin-top: 0.5rem; margin-bottom: 1.5rem;">
+            State-changing operations require signed CSRF tokens and step-up password verification.
+        </p>
+
+        <!-- Pause Control -->
+        <div style="padding: 1rem; border: 1px solid var(--border); border-radius: 0.375rem; margin-bottom: 1rem;">
+            <h4>Pause Trading</h4>
+            <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0.25rem 0 0.75rem 0;">
+                Halts all new proposal generation. Active positions continue to be monitored.
+            </p>
+            <form method="POST" action="/api/control/pause">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-warning">Pause Trading</button>
+            </form>
+        </div>
+
+        <!-- Resume Control with Step-Up -->
+        <div style="padding: 1rem; border: 1px solid var(--border); border-radius: 0.375rem; margin-bottom: 1rem;">
+            <h4>Resume Trading (Step-Up Required)</h4>
+            <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0.25rem 0 0.75rem 0;">
+                Re-enables proposal generation and entry loops. Requires master password.
+            </p>
+            <form method="POST" action="/api/control/resume">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <div style="margin-bottom: 0.5rem;">
+                    <input type="password" name="step_up_password" placeholder="Confirm Master Password" required
+                           style="background: var(--bg-card); border: 1px solid var(--border); color: #fff; padding: 0.4rem 0.8rem; border-radius: 0.375rem; width: 100%;">
+                </div>
+                <button type="submit" class="btn">Resume Trading</button>
+            </form>
+        </div>
+
+        <!-- Panic Button with Step-Up -->
+        <div style="padding: 1rem; border: 1px solid #EF444444; background: #EF444411; border-radius: 0.375rem;">
+            <h4 style="color: #F87171;">Emergency Panic (Kill Switch)</h4>
+            <p style="font-size: 0.8rem; color: #FCA5A5; margin: 0.25rem 0 0.75rem 0;">
+                Immediately engages the hard kill switch and sends market square-off orders for all open positions.
+            </p>
+            <form method="POST" action="/api/control/panic">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <div style="margin-bottom: 0.5rem;">
+                    <input type="password" name="step_up_password" placeholder="Confirm Master Password" required
+                           style="background: var(--bg-card); border: 1px solid var(--border); color: #fff; padding: 0.4rem 0.8rem; border-radius: 0.375rem; width: 100%;">
+                </div>
+                <button type="submit" class="btn btn-danger">🚨 EXECUTE PANIC HALT</button>
+            </form>
+        </div>
+    </div>
+{% endif %}
+{% endblock %}

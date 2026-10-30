@@ -1,0 +1,445 @@
+"""
+config.py — Hard caps, bounds, and environment settings for Macros.
+
+Rules:
+  - This file is mounted READ-ONLY into every container.
+  - The learner has no write path to this file or to .env.
+  - Hard caps are loaded once at startup; they are read-only at runtime.
+  - PARAM_BOUNDS is a stub; Phase 8 fills in the real bounds.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Enforce Indian Standard Time (IST: UTC+05:30) across all standard loggers
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_converter(*args: Any) -> time.struct_time:
+    ts = args[-1] if args and isinstance(args[-1], (int, float)) else time.time()
+    return datetime.fromtimestamp(ts, tz=IST).timetuple()
+
+
+logging.Formatter.converter = _ist_converter
+
+
+class Settings(BaseSettings):
+    """All configuration read from environment variables / .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        # Extra fields are forbidden — protects against typo-silencing bugs.
+        extra="forbid",
+        frozen=True,
+    )
+
+    # ── Environment ──────────────────────────────────────────────────────────
+    MACROS_ENV: str = Field(
+        default="paper",
+        description="Runtime environment: dev | paper | live. Defaults to paper.",
+    )
+    CONFIG_HOST_PATH: str = Field(
+        default="./config",
+        description="Host path to config mount.",
+    )
+
+    # ── Trading Modes ────────────────────────────────────────────────────────
+    INTRADAY_ENABLED: bool = Field(
+        default=True,
+        description="Enable equity MIS intraday trading (leverage up to MAX_LEVERAGE).",
+    )
+    MULTIDAY_ENABLED: bool = Field(
+        default=False,
+        description="Enable equity delivery CNC multiday trading (no leverage).",
+    )
+    CRYPTO_ENABLED: bool = Field(
+        default=False,
+        description="Enable CoinDCX crypto trading (paper only, leverage up to min(MAX_LEVERAGE, CRYPTO_MAX_LEVERAGE)).",
+    )
+    CRYPTO_MAX_LEVERAGE: float = Field(
+        default=5.0,
+        description="Maximum allowed leverage for crypto products.",
+    )
+
+    # ── Strategy Flags ───────────────────────────────────────────────────────
+    STRATEGY_ORB_ENABLED: bool = Field(
+        default=True,
+        description="Enable Opening Range Breakout strategy.",
+    )
+    STRATEGY_VWAP_PULLBACK_ENABLED: bool = Field(
+        default=True,
+        description="Enable VWAP Pullback strategy.",
+    )
+    STRATEGY_GAP_AND_GO_ENABLED: bool = Field(
+        default=True,
+        description="Enable Gap and Go strategy.",
+    )
+    STRATEGY_SECTOR_RS_ENABLED: bool = Field(
+        default=True,
+        description="Enable Sector Relative Strength strategy.",
+    )
+    STRATEGY_SQUEEZE_BREAKOUT_ENABLED: bool = Field(
+        default=True,
+        description="Enable Squeeze Breakout strategy.",
+    )
+    STRATEGY_MEAN_REVERSION_ENABLED: bool = Field(
+        default=True,
+        description="Enable Mean Reversion strategy.",
+    )
+    STRATEGY_DONCHIAN_BREAKOUT_ENABLED: bool = Field(
+        default=True,
+        description="Enable Donchian Breakout strategy.",
+    )
+
+    # ── Database ─────────────────────────────────────────────────────────────
+    DATABASE_URL: SecretStr = Field(
+        default=SecretStr("postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros"),
+        description="PostgreSQL connection string.",
+    )
+    POSTGRES_PASSWORD: SecretStr = Field(
+        default=SecretStr(""),
+        description="Postgres password (for compose).",
+    )
+
+    # ── Redis ────────────────────────────────────────────────────────────────
+    REDIS_URL: SecretStr = Field(
+        default=SecretStr("redis://:REDACTED_REDIS_PW@redis:6379/0"),
+        description="Redis connection string.",
+    )
+    REDIS_PASSWORD: SecretStr = Field(
+        default=SecretStr(""),
+        description="Redis AUTH password.",
+    )
+
+    # ── Upstox ───────────────────────────────────────────────────────────────
+    UPSTOX_API_KEY: SecretStr = Field(default=SecretStr(""), description="Upstox API key.")
+    UPSTOX_SECRET: SecretStr = Field(default=SecretStr(""), description="Upstox API secret.")
+    UPSTOX_MOBILE: SecretStr = Field(default=SecretStr(""), description="Registered mobile number.")
+    UPSTOX_PIN: SecretStr = Field(default=SecretStr(""), description="Upstox login PIN.")
+    UPSTOX_TOTP_SECRET: SecretStr = Field(default=SecretStr(""), description="TOTP seed (base32).")
+    UPSTOX_WHITELISTED_IP: str = Field(default="0.0.0.0", description="Upstox-whitelisted static IP.")
+
+    # ── CoinDCX ──────────────────────────────────────────────────────────────
+    COINDCX_API_KEY: SecretStr = Field(default=SecretStr(""), description="CoinDCX API key.")
+    COINDCX_API_SECRET: SecretStr = Field(default=SecretStr(""), description="CoinDCX API secret.")
+    COINDCX_TAKER_FEE_PCT: float | None = Field(default=None, description="CoinDCX taker fee % (e.g. 0.2).")
+    COINDCX_MAKER_FEE_PCT: float | None = Field(default=None, description="CoinDCX maker fee % (e.g. 0.2).")
+    COINDCX_GST_PCT: float | None = Field(default=None, description="GST % on crypto brokerage (e.g. 18.0).")
+    COINDCX_TDS_PCT: float | None = Field(default=None, description="TDS % on crypto sell side (e.g. 1.0).")
+    COINDCX_FUNDING_PCT: float | None = Field(default=None, description="Funding/interest % per period.")
+    COINDCX_SLIPPAGE_PCT: float | None = Field(default=None, description="Crypto slippage % (e.g. 0.05).")
+
+    # ── Discord ───────────────────────────────────────────────────────────────
+    DISCORD_WEBHOOK_URL: SecretStr = Field(default=SecretStr(""), description="Discord alert webhook.")
+    DISCORD_BOT_TOKEN: SecretStr = Field(default=SecretStr(""), description="Discord bot token.")
+    DISCORD_OWNER_ID: str = Field(default="", description="Discord user ID of the owner.")
+
+    # ── LLM ──────────────────────────────────────────────────────────────────
+    GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), description="Google Gemini AI Studio key.")
+    GROQ_API_KEY: SecretStr = Field(default=SecretStr(""), description="Groq API key (fallback LLM).")
+    OPENROUTER_API_KEY: SecretStr = Field(default=SecretStr(""), description="OpenRouter key (fallback LLM).")
+    FREELLM_API_KEY: SecretStr = Field(default=SecretStr(""), description="FreeLLM API key.")
+    FREELLM_BASE_URL: str = Field(
+        default="http://127.0.0.1:3001/v1", description="FreeLLM OpenAI-compatible base URL."
+    )
+    FREELLM_MODEL: str = Field(
+        default="auto", description="FreeLLM model identifier."
+    )
+
+    # ── Dashboard / session ───────────────────────────────────────────────────
+    DASHBOARD_PASSWORD_HASH: SecretStr = Field(
+        default=SecretStr(""), description="argon2id hash of the owner's dashboard password."
+    )
+    SESSION_SECRET: SecretStr = Field(
+        default=SecretStr(""), description="Secret for signing server-side session cookies."
+    )
+
+    # ── Order signing & Risk Guard Service ─────────────────────────────────────
+    RISK_SIGNING_KEY: SecretStr = Field(
+        default=SecretStr(""), description="256-bit HMAC key; only risk-guard reads this."
+    )
+    RISK_GUARD_URL: str = Field(
+        default="http://risk-guard:8000",
+        description="Internal URL of the isolated risk-guard evaluation service.",
+    )
+
+    # ── Kronos optional ML signal ─────────────────────────────────────────────
+    KRONOS_ENABLED: bool = Field(
+        default=False, description="Enable optional Kronos ML prediction signal."
+    )
+    KRONOS_MODEL_ID: str = Field(
+        default="NeoQuasar/Kronos-mini", description="HuggingFace model repository ID."
+    )
+    KRONOS_MODEL_REVISION: str = Field(
+        default="v1.0.0", description="Pinned model revision tag or commit hash."
+    )
+    KRONOS_SERVICE_URL: str = Field(
+        default="http://kronos:8001", description="Kronos prediction microservice URL."
+    )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # HARD CAPS  (stated by owner or proposed; never modified by the learner)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    # Capital and loss limits
+    START_CAPITAL_INR: float = Field(
+        default=10000.0, description="Initial paper capital in INR (stated)."
+    )
+    DAILY_LOSS_LIMIT_INR: float = Field(
+        default=1000.0,
+        description="Freeze new entries when daily loss reaches this (10% of START_CAPITAL_INR: ₹1,000).",
+    )
+    EQUITY_FLOOR_INR: float = Field(
+        default=8000.0,
+        description="Freeze new entries when equity falls to this floor (80% of START_CAPITAL_INR: ₹8,000).",
+    )
+
+    # Leverage and exposure
+    MAX_LEVERAGE: float = Field(
+        default=5.0, description="Maximum leverage for crypto paper trades (stated)."
+    )
+    MAX_RISK_PER_TRADE_PCT: float = Field(
+        default=2.0,
+        description="Max risk % of equity per trade (proposed; confirm with owner).",
+    )
+    MAX_OPEN_POSITIONS: int = Field(
+        default=3,
+        description="Max simultaneous open positions (proposed; confirm with owner).",
+    )
+    SECTOR_RISK_BUDGET_PCT: float = Field(
+        default=3.0,
+        description="Max correlated same-sector risk % of equity (proposed).",
+    )
+    MAX_COST_R: float = Field(
+        default=0.25,
+        description="Maximum allowable round-trip transaction cost as a fraction of initial risk 1R.",
+    )
+
+    # Cycle timings (in seconds unless named with _MIN suffix)
+    CYCLE_SECONDS: int = Field(default=300, description="Main trading cycle interval (stated: 5 min).")
+    MONITOR_SECONDS: int = Field(default=30, description="Position monitor interval (stated: 30 s).")
+    QUOTE_MAX_AGE_SEC: int = Field(
+        default=600,
+        description="Maximum permissible age of price quote in seconds before treating as stale (stated: 600 s).",
+    )
+    SECTOR_REEVAL_MIN: int = Field(
+        default=30, description="Sector re-evaluation interval in minutes (stated)."
+    )
+
+    # Entry/exit cutoffs (IST, 24 h strings)
+    ENTRY_CUTOFF_IST: str = Field(
+        default="15:00", description="No new entries after this time IST (stated)."
+    )
+    INTRADAY_SQUAREOFF_IST: str = Field(
+        default="15:20", description="Intraday positions squared off at this time IST (stated)."
+    )
+
+    # Screener
+    SCAN_TOP_N: int = Field(
+        default=10, description="Top N symbols to scan per sector (proposed; owner said 5 or 10)."
+    )
+
+    # Proposal / selection counts
+    PROPOSALS_PER_CYCLE: int = Field(
+        default=5, description="Strategy agents generate this many proposals per cycle (stated)."
+    )
+    SELECTED_PER_CYCLE: int = Field(
+        default=2, description="Allocator selects this many proposals per cycle (stated)."
+    )
+
+    # Compliance / rate limits
+    MAX_ORDERS_PER_SEC: int = Field(
+        default=2,
+        description="Max orders per second to stay within exchange thresholds (proposed).",
+    )
+
+    # LLM influence ceiling
+    LLM_SCORE_INFLUENCE_CAP: float = Field(
+        default=0.20,
+        description="LLM score may move a signal at most this fraction (proposed).",
+    )
+
+    # Learner
+    LEARN_MIN_TRADES: int = Field(
+        default=30, description="Minimum trades before learner adjusts weights (proposed)."
+    )
+    ROLLBACK_TOLERANCE: float = Field(
+        default=0.10,
+        description="Rolling expectancy degradation fraction that triggers rollback (proposed).",
+    )
+    ROLLBACK_WINDOW_TRADES: int = Field(
+        default=40,
+        description="Rolling trade window used by dual-gate rollback evaluator.",
+    )
+    ROLLBACK_ABS_TOLERANCE_R: float = Field(
+        default=0.35,
+        description="Max acceptable mean-R drop vs baseline before Gate-1 fires (in R units).",
+    )
+    PARAM_DRIFT_CAP_PCT: float = Field(
+        default=0.30,
+        description="Max % any single parameter may drift from its initial seed value.",
+    )
+    LEARNER_COOLDOWN_DAYS: int = Field(
+        default=5,
+        description="Calendar days blocked between tuning runs after a rollback.",
+    )
+    MAX_TRADES_PER_DAY: int = Field(
+        default=6,
+        description="Hard daily trade count cap enforced at entry gate.",
+    )
+    SHADOW_WEIGHT: float = Field(
+        default=0.5,
+        description="Weight of shadow (non-executed) outcomes when updating the bandit (0–1).",
+    )
+    PARAM_CONSTRAINTS: dict[str, str] = Field(
+        default_factory=lambda: {
+            "sl_lt_tp": "sl_multiplier < tp_multiplier",
+            "sizing_positive": "sizing_multiplier > 0",
+            "confidence_range": "confidence_threshold > 0",
+        },
+        description="Named cross-param invariant expressions. Checked before every write.",
+    )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # PARAM_BOUNDS — stub; Phase 8 fills in real ranges for every learnable param
+    # ─────────────────────────────────────────────────────────────────────────
+    # Format: {param_name: (min_value, max_value)}
+    # The learner must clamp every output to these bounds before writing.
+
+    PARAM_BOUNDS: dict[str, tuple[float, float]] = Field(
+        default_factory=lambda: {
+            "strategy_weight": (0.0, 1.0),
+            "confidence_threshold": (0.3, 0.9),
+            "sizing_multiplier": (0.5, 2.0),
+            "tp_multiplier": (1.0, 5.0),
+            "sl_multiplier": (0.5, 3.0),
+            # Strategy parameter bounds
+            "orb_range_bars": (1.0, 12.0),
+            "orb_volume_mult": (1.0, 3.0),
+            "vwap_pullback_atr_mult": (0.5, 3.0),
+            "gap_min_pct": (0.5, 5.0),
+            "sector_rs_zscore_thresh": (0.5, 3.0),
+            "squeeze_keltner_mult": (1.0, 2.5),
+            "mean_reversion_z_thresh": (1.5, 3.5),
+            "mean_reversion_rsi_low": (5.0, 25.0),
+            "mean_reversion_rsi_high": (75.0, 95.0),
+            "donchian_period": (10.0, 50.0),
+            "max_hold_days": (3.0, 30.0),
+        },
+        description="Min/max bounds for every learnable parameter. Learner must not exceed these.",
+    )
+
+    # ── Validators ────────────────────────────────────────────────────────────
+
+    @field_validator("MACROS_ENV")
+    @classmethod
+    def validate_env(cls, v: str) -> str:
+        allowed = {"dev", "paper", "live"}
+        if v not in allowed:
+            raise ValueError(f"MACROS_ENV must be one of {allowed}, got {v!r}")
+        return v
+
+    @field_validator("DAILY_LOSS_LIMIT_INR", "EQUITY_FLOOR_INR", "START_CAPITAL_INR")
+    @classmethod
+    def validate_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("Capital/loss limits must be positive.")
+        return v
+
+    @field_validator("SECTOR_REEVAL_MIN")
+    @classmethod
+    def validate_sector_reeval(cls, v: int) -> int:
+        if v < 1 or v > 1440:
+            raise ValueError(f"SECTOR_REEVAL_MIN must be between 1 and 1440 minutes, got {v}")
+        return v
+
+    @model_validator(mode="after")
+    def validate_live_requires_armed(self) -> Settings:
+        """Prevent live mode from being accidentally enabled."""
+        if self.MACROS_ENV == "live":
+            raise ValueError(
+                "MACROS_ENV=live is not enabled in v1. "
+                "Set MACROS_ENV=paper or MACROS_ENV=dev."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_floor_below_capital(self) -> Settings:
+        if self.EQUITY_FLOOR_INR >= self.START_CAPITAL_INR:
+            raise ValueError(
+                "EQUITY_FLOOR_INR must be less than START_CAPITAL_INR."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_at_least_one_mode_enabled(self) -> Settings:
+        """Refuse to start if all trading modes are disabled."""
+        if not (self.INTRADAY_ENABLED or self.MULTIDAY_ENABLED or self.CRYPTO_ENABLED):
+            raise ValueError(
+                "All trading modes are disabled. At least one of INTRADAY_ENABLED, "
+                "MULTIDAY_ENABLED, or CRYPTO_ENABLED must be true."
+            )
+        return self
+
+    def is_paper(self) -> bool:
+        return self.MACROS_ENV == "paper"
+
+    def is_dev(self) -> bool:
+        return self.MACROS_ENV == "dev"
+
+
+# ── Module-level singleton ────────────────────────────────────────────────────
+# Loaded once at import time; all modules import `settings` from here.
+# The learner imports this but can never call settings.__setattr__; pydantic
+# models are immutable after construction (model_config frozen would enforce
+# this — set frozen=True in Phase 8 after confirming no mutation happens).
+
+settings = Settings()  # type: ignore[call-arg]
+
+
+# ── Redaction helper (used by logging filter) ─────────────────────────────────
+
+_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
+    name
+    for name, field_info in Settings.model_fields.items()
+    if field_info.annotation is SecretStr
+    or (
+        hasattr(field_info, "metadata")
+        and any(
+            getattr(m, "__class__", None) is SecretStr for m in (field_info.metadata or [])
+        )
+    )
+)
+
+
+def is_secret_field(name: str) -> bool:
+    """Return True if the settings field *name* holds a secret value."""
+    return name in _SECRET_FIELD_NAMES
+
+
+def redact_value(value: Any) -> str:
+    """Return a safe placeholder string for a secret value."""
+    return "***REDACTED***"
+
+
+# ── Startup banner (logged by each service, never prints secrets) ─────────────
+
+def log_startup_config() -> dict[str, Any]:
+    """Return a safe dict of non-secret config values suitable for INFO logging."""
+    safe: dict[str, Any] = {}
+    for name in Settings.model_fields:
+        if is_secret_field(name):
+            safe[name] = redact_value(None)
+        else:
+            safe[name] = getattr(settings, name)
+    safe["_loaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return safe
