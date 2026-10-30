@@ -436,16 +436,30 @@ class LearnerOrchestrator:
         except Exception as exc:
             logger.debug("LearnerOrchestrator: DB candle load error: %s", exc)
 
-        # Fallback to realistic synthetic candle generation if DB has insufficient candles
+        # Fallback to realistic synthetic candle generation ONLY in dev mode
         if len(candles) < 50:
-            from core.engine import DEFAULT_ACTIVE_INSTRUMENTS, TradingEngine
+            if getattr(settings, "MACROS_ENV", "dev") == "dev":
+                from core.engine import DEFAULT_ACTIVE_INSTRUMENTS, TradingEngine
 
-            engine = TradingEngine()
-            for inst in DEFAULT_ACTIVE_INSTRUMENTS[:5]:
-                sym = inst["symbol"]
-                p = inst["price"]
-                gen = engine.generate_candles_if_needed(sym, p, count=60)
-                candles.extend(gen)
+                engine = TradingEngine()
+                for inst in DEFAULT_ACTIVE_INSTRUMENTS[:5]:
+                    sym = inst["symbol"]
+                    p = inst["price"]
+                    gen = engine.generate_candles_if_needed(sym, p, count=60)
+                    candles.extend(gen)
+            else:
+                logger.info(
+                    "LearnerOrchestrator: insufficient historical candles in DB (%d < 50); skipping idle backtest sweep in %s mode",
+                    len(candles),
+                    getattr(settings, "MACROS_ENV", "paper"),
+                )
+                return {
+                    "status": "SKIPPED",
+                    "reason": f"Insufficient candles in DB ({len(candles)} < 50)",
+                    "best_params": None,
+                    "best_mean_r": 0.0,
+                    "evaluated_candidates": 0,
+                }
 
         # Candidate parameter grid for exploration
         candidates = [

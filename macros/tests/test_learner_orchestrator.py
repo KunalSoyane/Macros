@@ -1,8 +1,10 @@
 """Unit tests for LearnerOrchestrator in core.learner.orchestrator."""
 
+import datetime
 from unittest.mock import MagicMock, patch
 import pytest
 
+from core.data.models import Candle
 from core.learner.orchestrator import LearnerOrchestrator
 
 
@@ -41,14 +43,27 @@ async def test_orchestrator_normal_cycle_unchanged():
 async def test_orchestrator_idle_backtest_sweep():
     orchestrator = LearnerOrchestrator()
 
+    mock_candles = [
+        Candle(
+            instrument_id=1,
+            ts=datetime.datetime.now(datetime.timezone.utc),
+            open=4500.0 + i,
+            high=4510.0 + i,
+            low=4490.0 + i,
+            close=4505.0 + i,
+            volume=1000.0,
+            interval="5m",
+            source="upstox_hist",
+        )
+        for i in range(60)
+    ]
+
     with patch("core.learner.orchestrator.get_db_session") as mock_db:
         mock_sess = MagicMock()
         mock_db.return_value.__enter__.return_value = mock_sess
-        # Mock empty candles from DB so it uses generated fallback
-        mock_sess.execute.return_value.scalars.return_value.all.return_value = []
+        mock_sess.execute.return_value.scalars.return_value.all.return_value = mock_candles
 
         res = await orchestrator.run_idle_backtest_sweep()
         assert "best_params" in res
         assert "best_mean_r" in res
         assert res["evaluated_candidates"] > 0
-
