@@ -24,8 +24,10 @@ from config import settings
 from core.data.db import get_db_session
 from core.data.models import (
     Candle,
+    LearnerAdvisory,
     LearnerParameter,
     LearnerRun,
+    ParamChange,
     ParamsVersion,
     Prediction,
     Trade,
@@ -33,6 +35,7 @@ from core.data.models import (
 from core.learner.bandit import StrategyBandit
 from core.learner.idle_backtester import IdleBacktester
 from core.learner.optimizer import GridOptimizer
+from core.learner.reporter import LearnerReporter
 from core.learner.rollback import DualGateRollback
 from core.learner.shadow_resolver import ShadowResolver
 
@@ -50,6 +53,7 @@ class LearnerOrchestrator:
         )
         self.grid_optimizer = GridOptimizer()
         self.idle_backtester = IdleBacktester()
+        self.reporter = LearnerReporter()
 
     async def run_once(self, trade_date: date | None = None) -> dict[str, Any]:
         """Execute one complete post-market learning cycle with idempotency and session checks."""
@@ -158,19 +162,22 @@ class LearnerOrchestrator:
 
             for trade in raw_trades:
                 strat = trade["strategy_name"]
-                is_win = trade["realized_r"] > 0
-                bandit.update(strat, won=is_win, pnl=trade["realized_r"])
+                r_net = float(trade.get("realized_r_net", trade.get("realized_r", 0.0)))
+                is_win = r_net > 0
+                bandit.update(strat, won=is_win, pnl=r_net, realized_r_net=r_net)
                 bandit.update_pooled(
                     strategy=strat,
                     regime_label=trade.get("regime_label", "UNKNOWN"),
                     vol_bucket_str=trade.get("vol_bucket", "MED"),
                     won=is_win,
                     weight=1.0,
-                    pnl=trade["realized_r"],
+                    pnl=r_net,
+                    realized_r_net=r_net,
                 )
 
             for sr in shadow_results:
-                if not sr.is_fault:
+                # Do NOT drop confident losing predictions; only drop system/data faults
+                if not getattr(sr, "system_fault", False):
                     bandit.update_pooled(
                         strategy=sr.strategy_name,
                         regime_label="SHADOW",
@@ -178,6 +185,7 @@ class LearnerOrchestrator:
                         won=sr.is_win,
                         weight=settings.SHADOW_WEIGHT,
                         pnl=sr.realized_r,
+                        realized_r_net=sr.realized_r,
                     )
 
             # ── Step 5: Grid optimizer evaluation ───────────────────
@@ -191,15 +199,22 @@ class LearnerOrchestrator:
 
             # ── Step 6: Dual-gate rollback check ────────────────────
             baseline_r = active_version.baseline_mean_r if active_version else 0.0
-            decision = self.dual_gate.evaluate(r_series, baseline_mean_r=baseline_r)
+            decision = self.dual_gate.evaluate(raw_trades or r_series, baseline_mean_r=baseline_r)
             logger.info("LearnerOrchestrator: rollback check -> %s", decision.reason)
 
             rollback_triggered = decision.should_rollback
 
+            applied_adaptations: list[dict[str, Any]] = []
+            rollback_records: list[dict[str, Any]] = []
+
             if rollback_triggered:
-                self._revert_to_previous_version()
+                prev_v = self._revert_to_previous_version(decision=decision, run_id=run_id)
                 status = "ROLLED_BACK"
-                new_ver = None
+                new_ver = prev_v
+                rollback_records.append({
+                    "version": prev_v,
+                    "reason": decision.reason,
+                })
             elif grid_proposal is not None:
                 # Check safety constraints before committing any parameter changes
                 bounds = dict(settings.PARAM_BOUNDS)
@@ -220,26 +235,33 @@ class LearnerOrchestrator:
                     new_ver = active_version.version if active_version else 1
                 else:
                     new_params = self._build_new_params(grid_proposal)
-                    new_ver = self._commit_new_version(new_params, decision, r_series)
+                    new_ver = self._commit_new_version(new_params, decision, r_series, run_id=run_id)
                     status = "APPLIED"
+                    applied_adaptations.append({
+                        "param_name": "grid_params",
+                        "old_val": current_atr_mult,
+                        "new_val": grid_proposal.atr_sl_mult,
+                        "reason": f"Grid optimization improvement (RR: {grid_proposal.rr_ratio})",
+                    })
             else:
                 status = "UNCHANGED"
                 new_ver = active_version.version if active_version else 1
 
-                # ── Step 7: Advisory idle backtest ───────────────────
-                try:
-                    bt = self.idle_backtester.run_bootstrap(
-                        candles=[],
-                        proposed_params=new_params,
-                    )
-                    logger.info(
-                        "IdleBacktester: bootstrap mean_R=%.3f p5=%.3f p95=%.3f",
-                        bt.mean_r,
-                        bt.p5_r,
-                        bt.p95_r,
-                    )
-                except Exception as exc:
-                    logger.warning("IdleBacktester: advisory validation skipped: %s", exc)
+            # ── Step 7: Advisory idle backtest ───────────────────
+            try:
+                bt = self.idle_backtester.run_bootstrap(
+                    candles=[],
+                    proposed_params={"atr_sl_mult": current_atr_mult, "rr_ratio": current_rr},
+                )
+                logger.info(
+                    "IdleBacktester: bootstrap mean_R=%.3f p5=%.3f p95=%.3f look_ahead_ok=%s",
+                    bt.mean_r,
+                    bt.p5_r,
+                    bt.p95_r,
+                    bt.look_ahead_ok,
+                )
+            except Exception as exc:
+                logger.warning("IdleBacktester: advisory validation skipped: %s", exc)
 
             # ── Step 8: Persist bandit state ─────────────────────────
             with get_db_session() as sess:
@@ -260,6 +282,23 @@ class LearnerOrchestrator:
                 status=status,
                 notes=decision.reason,
             )
+
+            # ── Step 10: Dispatch post-market Discord notification ───
+            try:
+                mean_brier = 0.0
+                if shadow_results:
+                    brier_vals = [getattr(sr, "brier_score", 0.0) for sr in shadow_results if hasattr(sr, "brier_score")]
+                    if brier_vals:
+                        mean_brier = sum(brier_vals) / len(brier_vals)
+
+                self.reporter.send_daily_report(
+                    strategy_weights=bandit.get_weights(),
+                    adaptations=applied_adaptations,
+                    rollbacks=rollback_records,
+                    calibration_brier=mean_brier,
+                )
+            except Exception as rpt_exc:
+                logger.debug("LearnerOrchestrator: Discord reporting skipped/failed: %s", rpt_exc)
 
             result = {
                 **result,
@@ -307,7 +346,7 @@ class LearnerOrchestrator:
             return False
 
     def _load_r_series(self, n: int) -> tuple[list[float], list[dict[str, Any]]]:
-        """Load recent resolved trade records excluding flagged faults."""
+        """Load recent resolved trade records excluding flagged system/data faults."""
         try:
             with get_db_session() as sess:
                 rows = (
@@ -315,7 +354,7 @@ class LearnerOrchestrator:
                         select(Prediction)
                         .where(
                             Prediction.actual_outcome.isnot(None),
-                            Prediction.is_fault.is_(False),
+                            Prediction.system_fault.is_(False),
                             Prediction.is_shadow.is_(False),
                         )
                         .order_by(Prediction.created_at.desc())
@@ -328,9 +367,13 @@ class LearnerOrchestrator:
             trades = [
                 {
                     "strategy_name": r.strategy_name,
-                    "realized_r": float(r.realized_pnl or 0.0),
+                    "realized_r": float(r.realized_r_net if r.realized_r_net is not None else (r.realized_pnl or 0.0)),
+                    "realized_r_net": float(r.realized_r_net if r.realized_r_net is not None else (r.realized_pnl or 0.0)),
+                    "realized_r_gross": float(r.realized_r_gross) if r.realized_r_gross is not None else None,
+                    "trade_date": r.created_at.date() if r.created_at else None,
                     "regime_label": "UNKNOWN",
                     "vol_bucket": "MED",
+                    "system_fault": r.system_fault,
                 }
                 for r in rows
             ]
@@ -418,6 +461,7 @@ class LearnerOrchestrator:
         params: dict[str, float],
         decision: Any,
         r_series: list[float],
+        run_id: str = "",
     ) -> int:
         """Commit an immutable new params_versions entry and update active learner_parameters."""
         try:
@@ -438,6 +482,7 @@ class LearnerOrchestrator:
                     existing = sess.execute(
                         select(LearnerParameter).where(LearnerParameter.param_name == pname)
                     ).scalar_one_or_none()
+                    old_val = float(existing.current_value) if existing else pval
                     if existing:
                         existing.current_value = pval
                         existing.version = new_ver
@@ -452,13 +497,32 @@ class LearnerOrchestrator:
                                 version=new_ver,
                             )
                         )
+                    if abs(old_val - pval) > 1e-4:
+                        sess.add(
+                            ParamChange(
+                                run_id=run_id or uuid.uuid4().hex,
+                                param_name=pname,
+                                before_version=last_ver,
+                                after_version=new_ver,
+                                before_value=old_val,
+                                after_value=pval,
+                                reason=getattr(decision, "reason", "Grid optimization update"),
+                                n_trades=getattr(decision, "n_trades", len(r_series)),
+                                n_days=getattr(decision, "n_days", 1),
+                                improvement_r=getattr(decision, "delta_r", 0.0),
+                                ci_low=getattr(decision, "lcb_95", 0.0),
+                                ci_high=getattr(decision, "ucb_95", 0.0),
+                                bound_check_passed=True,
+                                rollback_pointer=False,
+                            )
+                        )
                 sess.commit()
                 return new_ver
         except Exception as exc:
             logger.error("LearnerOrchestrator: failed committing new params version: %s", exc)
             return 0
 
-    def _revert_to_previous_version(self) -> None:
+    def _revert_to_previous_version(self, decision: Any = None, run_id: str = "") -> int:
         """Rollback active parameters to the prior version snapshot."""
         try:
             with get_db_session() as sess:
@@ -473,8 +537,9 @@ class LearnerOrchestrator:
                     logger.warning(
                         "LearnerOrchestrator: no previous version available for rollback"
                     )
-                    return
+                    return 0
 
+                curr = versions[0]
                 prev = versions[1]
                 prev.is_rollback_pointer = True
 
@@ -483,13 +548,35 @@ class LearnerOrchestrator:
                         select(LearnerParameter).where(LearnerParameter.param_name == pname)
                     ).scalar_one_or_none()
                     if row:
+                        old_val = float(row.current_value)
                         row.current_value = pval
                         row.version = prev.version
+                        if abs(old_val - pval) > 1e-4:
+                            sess.add(
+                                ParamChange(
+                                    run_id=run_id or uuid.uuid4().hex,
+                                    param_name=pname,
+                                    before_version=curr.version,
+                                    after_version=prev.version,
+                                    before_value=old_val,
+                                    after_value=pval,
+                                    reason=f"Rollback to v{prev.version}: {getattr(decision, 'reason', '')}",
+                                    n_trades=getattr(decision, "n_trades", 0),
+                                    n_days=getattr(decision, "n_days", 0),
+                                    improvement_r=getattr(decision, "delta_r", 0.0),
+                                    ci_low=getattr(decision, "lcb_95", 0.0),
+                                    ci_high=getattr(decision, "ucb_95", 0.0),
+                                    bound_check_passed=True,
+                                    rollback_pointer=True,
+                                )
+                            )
 
                 sess.commit()
                 logger.warning("LearnerOrchestrator: ROLLED BACK to version %d", prev.version)
+                return prev.version
         except Exception as exc:
             logger.error("LearnerOrchestrator: rollback revert failed: %s", exc)
+            return 0
 
     def _write_run_row(self, run_id: str, run_start: datetime, **kwargs: Any) -> None:
         try:
@@ -508,12 +595,7 @@ class LearnerOrchestrator:
             logger.error("LearnerOrchestrator: failed writing run audit row: %s", exc)
 
     async def run_idle_backtest_sweep(self) -> dict[str, Any]:
-        """Continuous off-market strategy backtesting and parameter tuning sweep.
-
-        Evaluates candidate parameter combinations (SL/TP multipliers, confidence thresholds)
-        across historical candle blocks using stationary block bootstrap.
-        Saves improved thresholds to learner_parameters.
-        """
+        """Continuous off-market strategy backtesting and parameter tuning sweep."""
         candles: list[dict[str, Any]] = []
         try:
             with get_db_session() as sess:
@@ -537,14 +619,17 @@ class LearnerOrchestrator:
         # Fallback to realistic synthetic candle generation ONLY in dev mode
         if len(candles) < 50:
             if getattr(settings, "MACROS_ENV", "dev") == "dev":
-                from core.engine import DEFAULT_ACTIVE_INSTRUMENTS, TradingEngine
+                try:
+                    from core.engine import DEFAULT_ACTIVE_INSTRUMENTS, TradingEngine
 
-                engine = TradingEngine()
-                for inst in DEFAULT_ACTIVE_INSTRUMENTS[:5]:
-                    sym = inst["symbol"]
-                    p = inst["price"]
-                    gen = engine.generate_candles_if_needed(sym, p, count=60)
-                    candles.extend(gen)
+                    engine = TradingEngine()
+                    for inst in DEFAULT_ACTIVE_INSTRUMENTS[:5]:
+                        sym = inst["symbol"]
+                        p = inst["price"]
+                        gen = engine.generate_candles_if_needed(sym, p, count=60)
+                        candles.extend(gen)
+                except Exception as synth_err:
+                    logger.debug("LearnerOrchestrator: synthetic candle fallback error: %s", synth_err)
             else:
                 logger.info(
                     "LearnerOrchestrator: insufficient historical candles in DB (%d < 50); skipping idle backtest sweep in %s mode",
@@ -588,31 +673,24 @@ class LearnerOrchestrator:
                 best_params = cand
                 best_bt = bt
 
-        # Persist improved thresholds to learner_parameters
+        # Persist improved thresholds as ADVISORY only (never writes to learner_parameters or params_versions directly)
         if best_params and best_mean_r > 0.0:
             try:
                 with get_db_session() as sess:
-                    for k, v in best_params.items():
-                        row = sess.execute(
-                            select(LearnerParameter).where(LearnerParameter.param_name == k)
-                        ).scalar_one_or_none()
-                        if row:
-                            row.current_value = v
-                            row.updated_at = datetime.now(UTC)
-                        else:
-                            sess.add(
-                                LearnerParameter(
-                                    param_name=k,
-                                    param_scope="global",
-                                    current_value=v,
-                                    min_bound=0.1,
-                                    max_bound=5.0,
-                                    version=1,
-                                )
-                            )
+                    advisory = LearnerAdvisory(
+                        run_date=datetime.now(UTC).date(),
+                        candidate_params=best_params,
+                        mean_r=float(best_mean_r),
+                        std_r=float(best_bt.std_r if best_bt and hasattr(best_bt, "std_r") else 0.0),
+                        p5_r=float(best_bt.p5_r if best_bt else 0.0),
+                        p95_r=float(best_bt.p95_r if best_bt else 0.0),
+                        n_candles=len(candles),
+                        notes=f"Idle sweep candidate evaluated on {len(candles)} candles. Advisory only.",
+                    )
+                    sess.add(advisory)
                     sess.commit()
             except Exception as exc:
-                logger.warning("LearnerOrchestrator: failed persisting best thresholds: %s", exc)
+                logger.warning("LearnerOrchestrator: failed persisting idle advisory: %s", exc)
 
         return {
             "best_params": best_params,

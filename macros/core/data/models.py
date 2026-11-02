@@ -227,6 +227,9 @@ class Trade(Base):
     fees: Mapped[float] = mapped_column(Float, nullable=False)
     net_pnl: Mapped[float] = mapped_column(Float, nullable=False)
     exit_reason: Mapped[str] = mapped_column(String(64), nullable=False)  # SL, TP, TRAIL, CUTOFF, SQUAREOFF, LIQUIDATION
+    params_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    realized_r_gross: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realized_r_net: Mapped[float | None] = mapped_column(Float, nullable=True)
     entry_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     exit_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
@@ -315,7 +318,10 @@ class Prediction(Base):
     cost_r: Mapped[float | None] = mapped_column(Float, nullable=True)
     breakeven_p: Mapped[float | None] = mapped_column(Float, nullable=True)
     params_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    realized_r_gross: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realized_r_net: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_fault: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    system_fault: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, index=True
     )
@@ -408,4 +414,49 @@ class LearnerRun(Base):
             f"<LearnerRun run_id={self.run_id!r} status={self.status!r} "
             f"rb={self.rollback_triggered}>"
         )
+
+
+class LearnerAdvisory(Base):
+    """Advisory-only outcomes from off-market backtest sweeps."""
+
+    __tablename__ = "learner_advisories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    candidate_params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    mean_r: Mapped[float] = mapped_column(Float, nullable=False)
+    std_r: Mapped[float] = mapped_column(Float, nullable=False)
+    p5_r: Mapped[float] = mapped_column(Float, nullable=False)
+    p95_r: Mapped[float] = mapped_column(Float, nullable=False)
+    n_candles: Mapped[int] = mapped_column(Integer, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
+    )
+
+
+class ParamChange(Base):
+    """Immutable audit trail of parameter changes and rollback transitions."""
+
+    __tablename__ = "param_changes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    param_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    before_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    after_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    before_value: Mapped[float] = mapped_column(Float, nullable=False)
+    after_value: Mapped[float] = mapped_column(Float, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    n_trades: Mapped[int] = mapped_column(Integer, nullable=False)
+    n_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    improvement_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    bound_check_passed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    rollback_pointer: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, index=True
+    )
+
 

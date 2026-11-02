@@ -268,6 +268,23 @@ async def api_backtests(
     return JSONResponse(formatted)
 
 
+@app.get("/api/learning/changes")
+async def api_learning_changes(
+    limit: int = 50,
+    session: AuthSession = None,  # type: ignore[assignment]
+) -> JSONResponse:
+    """Return recent parameter adaptation and rollback records as JSON."""
+    changes = get_data_access().get_learning_changes(limit=limit)
+    formatted = []
+    for c in changes:
+        item = dict(c)
+        for k in ("timestamp", "created_at"):
+            if k in item and item[k] is not None:
+                item[k] = item[k].isoformat() if hasattr(item[k], "isoformat") else str(item[k])
+        formatted.append(item)
+    return JSONResponse(formatted)
+
+
 # ── Protected Control Actions (CSRF + Step-Up Auth) ──────────────────────────
 
 

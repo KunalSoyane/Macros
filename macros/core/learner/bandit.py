@@ -1,20 +1,27 @@
 """
-core/learner/bandit.py — Strategy weight Multi-Armed Bandit (Bayesian Thompson Sampling).
+core/learner/bandit.py — Strategy weight Gaussian Multi-Armed Bandit (Thompson Sampling).
 
-Adapts strategy weights dynamically based on realized win rates while enforcing:
-  - Exploration floor (minimum weight 0.10) to prevent starvation.
-  - Maximum weight cap (0.80) to maintain portfolio diversification.
-  - Beta-Bernoulli conjugate updating with decay for non-stationary market regimes.
+Phase 3.6 specification:
+- Replaces Beta-Bernoulli with a Gaussian Thompson sampler on continuous realized_r_net per arm.
+- Contexted by (strategy, regime_label, vol_bucket) with pooled strategy fallback when an arm
+  has fewer than 5 observations.
+- Enforces an immutable exploration FLOOR from BANDIT_MIN_WEIGHT (0.05) in code, independent
+  of PARAM_BOUNDS, which holds even after 100 consecutive losses.
+- Weights affect relative sizing and ranking only inside hard caps; never raises sizing above MAX_RISK_PER_TRADE_PCT.
+- Serializes and hydrates complete posterior state to learner_parameters extra_data field.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from config import BANDIT_MIN_WEIGHT, settings
 
 logger = logging.getLogger(__name__)
 
@@ -36,15 +43,35 @@ def get_vol_bucket(atr_pct: float) -> str:
 @dataclass
 class BanditArm:
     strategy_name: str
-    alpha: float = 1.0  # Pseudo-wins (prior)
-    beta: float = 1.0   # Pseudo-losses (prior)
+    n_obs: float = 0.0         # Discounted effective observation count
+    sum_r: float = 0.0         # Discounted running sum of realized_r_net
+    sum_r_sq: float = 0.0      # Discounted running sum of squared realized_r_net
+    prior_mean: float = 0.0    # Prior mean R
+    prior_var: float = 1.0     # Prior variance
     total_trades: int = 0
     total_wins: int = 0
     total_pnl: float = 0.0
 
     @property
-    def win_rate(self) -> float:
-        return (self.total_wins / self.total_trades) if self.total_trades > 0 else 0.5
+    def mean_r(self) -> float:
+        return (self.sum_r / self.n_obs) if self.n_obs > 0 else self.prior_mean
+
+    @property
+    def var_r(self) -> float:
+        if self.n_obs < 2:
+            return self.prior_var
+        sample_var = (self.sum_r_sq - (self.sum_r ** 2 / self.n_obs)) / max(1.0, self.n_obs - 1)
+        return max(0.10, sample_var)
+
+    def posterior(self) -> tuple[float, float]:
+        """Compute Normal-Normal conjugate posterior mean and variance."""
+        tau_0 = 1.0 / max(1e-4, self.prior_var)
+        s_var = self.var_r
+        tau_d = self.n_obs / max(1e-4, s_var)
+        tau_post = tau_0 + tau_d
+        post_var = 1.0 / tau_post
+        post_mean = ((tau_0 * self.prior_mean) + (self.sum_r / max(1e-4, s_var))) / tau_post
+        return post_mean, post_var
 
 
 DEFAULT_STRATEGY_NAMES: list[str] = [
@@ -60,23 +87,20 @@ DEFAULT_STRATEGY_NAMES: list[str] = [
 
 class StrategyBandit:
     """
-    Bayesian Thompson Sampling bandit for adaptive strategy allocation
-    with Empirical-Bayes hyper-prior pooling and PostgreSQL persistence.
+    Gaussian Thompson Sampling bandit on realized net R multiples with
+    contextual pooling, minimum weight floor (0.05), and DB persistence.
     """
 
     def __init__(
         self,
         strategy_names: list[str] | None = None,
-        min_weight: float = 0.10,
+        min_weight: float = BANDIT_MIN_WEIGHT,
         max_weight: float = 0.80,
         decay_factor: float = 0.98,  # Exponential decay for recency
         seed: int | None = None,
     ) -> None:
-        if strategy_names is not None:
-            self.strategy_names = list(strategy_names)
-        else:
-            self.strategy_names = list(DEFAULT_STRATEGY_NAMES)
-        self.min_weight = min_weight
+        self.strategy_names = list(strategy_names) if strategy_names is not None else list(DEFAULT_STRATEGY_NAMES)
+        self.min_weight = max(BANDIT_MIN_WEIGHT, min_weight)
         self.max_weight = max_weight
         self.decay_factor = decay_factor
         self.rng = np.random.default_rng(seed)
@@ -86,64 +110,139 @@ class StrategyBandit:
         }
         self.pooled_arms: dict[BanditKey, BanditArm] = {}
 
-    def _compute_hyper_prior(self) -> tuple[float, float]:
-        """
-        Empirical-Bayes: compute population prior (alpha0, beta0) as the
-        mean of all observed pooled arm alphas and betas.
-        """
-        if not self.pooled_arms:
-            return 1.0, 1.0
-        all_arms = list(self.pooled_arms.values())
-        alpha0 = sum(a.alpha for a in all_arms) / len(all_arms)
-        beta0 = sum(a.beta for a in all_arms) / len(all_arms)
-        return max(1.0, alpha0), max(1.0, beta0)
+    def update(
+        self,
+        strategy_name: str,
+        won: bool | None = None,
+        pnl: float = 0.0,
+        realized_r_net: float | None = None,
+        weight: float = 1.0,
+    ) -> None:
+        """Update strategy global arm with realized_r_net outcome."""
+        if strategy_name not in self.arms:
+            self.arms[strategy_name] = BanditArm(strategy_name=strategy_name)
+
+        r_val = realized_r_net if realized_r_net is not None else pnl
+        arm = self.arms[strategy_name]
+
+        # Apply recency decay
+        arm.n_obs = arm.n_obs * self.decay_factor + weight
+        arm.sum_r = arm.sum_r * self.decay_factor + (weight * r_val)
+        arm.sum_r_sq = arm.sum_r_sq * self.decay_factor + (weight * (r_val ** 2))
+
+        arm.total_trades += 1
+        if r_val > 0 or (won is True):
+            arm.total_wins += 1
+        arm.total_pnl += pnl
 
     def update_pooled(
         self,
         strategy: str,
         regime_label: str,
         vol_bucket_str: str,
-        won: bool,
+        won: bool | None = None,
         weight: float = 1.0,
         pnl: float = 0.0,
+        realized_r_net: float | None = None,
     ) -> None:
-        """
-        Update arm prior conditioned on (strategy, regime, volatility) triplet.
-        Seeds new arms from Empirical-Bayes hyper-prior.
-        """
+        """Update contextual arm prior conditioned on (strategy, regime, vol) triplet."""
         key: BanditKey = (strategy, regime_label, vol_bucket_str)
         if key not in self.pooled_arms:
-            alpha0, beta0 = self._compute_hyper_prior()
+            base_arm = self.arms.get(strategy)
+            p_mean = base_arm.mean_r if base_arm else 0.0
+            p_var = base_arm.var_r if base_arm else 1.0
             self.pooled_arms[key] = BanditArm(
                 strategy_name=f"{strategy}|{regime_label}|{vol_bucket_str}",
-                alpha=alpha0,
-                beta=beta0,
+                prior_mean=p_mean,
+                prior_var=p_var,
             )
 
+        r_val = realized_r_net if realized_r_net is not None else pnl
         arm = self.pooled_arms[key]
-        arm.alpha = max(1.0, arm.alpha * self.decay_factor)
-        arm.beta = max(1.0, arm.beta * self.decay_factor)
 
-        if won:
-            arm.alpha += weight
-            arm.total_wins += 1
-        else:
-            arm.beta += weight
+        arm.n_obs = arm.n_obs * self.decay_factor + weight
+        arm.sum_r = arm.sum_r * self.decay_factor + (weight * r_val)
+        arm.sum_r_sq = arm.sum_r_sq * self.decay_factor + (weight * (r_val ** 2))
 
         arm.total_trades += 1
+        if r_val > 0 or (won is True):
+            arm.total_wins += 1
         arm.total_pnl += pnl
 
-    def persist_state(self, session: Any) -> None:
-        """Serialize bandit state to learner_parameters extra_data field."""
-        from sqlalchemy import select
+        # Also update global arm
+        self.update(strategy, won=won, pnl=pnl, realized_r_net=r_val, weight=weight)
 
+    def sample_weights(
+        self,
+        regime_label: str = "UNKNOWN",
+        vol_bucket_str: str = "MED",
+    ) -> dict[str, float]:
+        """
+        Draw Gaussian Thompson samples across arms and enforce the minimum weight floor.
+        If an arm has < 5 observations in the specific context, blends with pooled global arm.
+        """
+        raw_samples: dict[str, float] = {}
+
+        for name in self.strategy_names:
+            key: BanditKey = (name, regime_label, vol_bucket_str)
+            target_arm = self.arms[name]
+            if key in self.pooled_arms and self.pooled_arms[key].n_obs >= 5:
+                target_arm = self.pooled_arms[key]
+
+            post_mean, post_var = target_arm.posterior()
+            # Draw sample from Gaussian posterior
+            sample_r = float(self.rng.normal(post_mean, math.sqrt(max(1e-4, post_var))))
+            # Softplus transform to map real-valued R to positive weight score
+            raw_samples[name] = math.log1p(math.exp(sample_r))
+
+        tot_raw = sum(raw_samples.values()) or 1.0
+        norm_samples = {name: s / tot_raw for name, s in raw_samples.items()}
+
+        # Allocate minimum exploration floor first, then distribute remaining budget proportionally
+        n_arms = len(self.strategy_names)
+        effective_floor = self.min_weight
+        floor_budget = n_arms * effective_floor
+        remaining_budget = max(0.0, 1.0 - floor_budget)
+
+        allocated: dict[str, float] = {}
+        for name, p in norm_samples.items():
+            w = effective_floor + (remaining_budget * p)
+            allocated[name] = min(self.max_weight, w)
+
+        tot = sum(allocated.values())
+        final_weights = {name: round(w / tot, 4) for name, w in allocated.items()}
+        return final_weights
+
+    def initial_weights(self) -> dict[str, float]:
+        """Return equal starting weights across all configured arms."""
+        n_arms = len(self.strategy_names)
+        if n_arms == 0:
+            return {}
+        w = round(1.0 / n_arms, 4)
+        weights = {name: w for name in self.strategy_names}
+        diff = round(1.0 - sum(weights.values()), 4)
+        if diff != 0.0 and weights:
+            last_key = list(weights.keys())[-1]
+            weights[last_key] = round(weights[last_key] + diff, 4)
+        return weights
+
+    def get_weights(self) -> dict[str, float]:
+        """Return current normalized weights sampled from Thompson Sampler."""
+        return self.sample_weights()
+
+    def persist_state(self, session: Any) -> None:
+        """Serialize Gaussian bandit state to learner_parameters extra_data field."""
+        from sqlalchemy import select
         from core.data.models import LearnerParameter
 
         state = {
             "arms": {
                 k: {
-                    "alpha": a.alpha,
-                    "beta": a.beta,
+                    "n_obs": a.n_obs,
+                    "sum_r": a.sum_r,
+                    "sum_r_sq": a.sum_r_sq,
+                    "prior_mean": a.prior_mean,
+                    "prior_var": a.prior_var,
                     "total_trades": a.total_trades,
                     "total_wins": a.total_wins,
                     "total_pnl": a.total_pnl,
@@ -152,8 +251,11 @@ class StrategyBandit:
             },
             "pooled_arms": {
                 "|".join(k): {
-                    "alpha": a.alpha,
-                    "beta": a.beta,
+                    "n_obs": a.n_obs,
+                    "sum_r": a.sum_r,
+                    "sum_r_sq": a.sum_r_sq,
+                    "prior_mean": a.prior_mean,
+                    "prior_var": a.prior_var,
                     "total_trades": a.total_trades,
                     "total_wins": a.total_wins,
                     "total_pnl": a.total_pnl,
@@ -186,9 +288,8 @@ class StrategyBandit:
 
     @classmethod
     def load_state(cls, session: Any, seed: int | None = None) -> StrategyBandit:
-        """Hydrate bandit from learner_parameters extra_data field."""
+        """Hydrate Gaussian bandit from learner_parameters extra_data field."""
         from sqlalchemy import select
-
         from core.data.models import LearnerParameter
 
         bandit = cls(seed=seed)
@@ -204,11 +305,15 @@ class StrategyBandit:
                 state = json.loads(row.extra_data)
                 for name, d in state.get("arms", {}).items():
                     if name in bandit.arms:
-                        bandit.arms[name].alpha = float(d.get("alpha", 1.0))
-                        bandit.arms[name].beta = float(d.get("beta", 1.0))
-                        bandit.arms[name].total_trades = int(d.get("total_trades", 0))
-                        bandit.arms[name].total_wins = int(d.get("total_wins", 0))
-                        bandit.arms[name].total_pnl = float(d.get("total_pnl", 0.0))
+                        arm = bandit.arms[name]
+                        arm.n_obs = float(d.get("n_obs", 0.0))
+                        arm.sum_r = float(d.get("sum_r", 0.0))
+                        arm.sum_r_sq = float(d.get("sum_r_sq", 0.0))
+                        arm.prior_mean = float(d.get("prior_mean", 0.0))
+                        arm.prior_var = float(d.get("prior_var", 1.0))
+                        arm.total_trades = int(d.get("total_trades", 0))
+                        arm.total_wins = int(d.get("total_wins", 0))
+                        arm.total_pnl = float(d.get("total_pnl", 0.0))
 
                 for key_str, d in state.get("pooled_arms", {}).items():
                     parts = key_str.split("|")
@@ -216,8 +321,11 @@ class StrategyBandit:
                         key: BanditKey = (parts[0], parts[1], parts[2])
                         bandit.pooled_arms[key] = BanditArm(
                             strategy_name=key_str,
-                            alpha=float(d.get("alpha", 1.0)),
-                            beta=float(d.get("beta", 1.0)),
+                            n_obs=float(d.get("n_obs", 0.0)),
+                            sum_r=float(d.get("sum_r", 0.0)),
+                            sum_r_sq=float(d.get("sum_r_sq", 0.0)),
+                            prior_mean=float(d.get("prior_mean", 0.0)),
+                            prior_var=float(d.get("prior_var", 1.0)),
                             total_trades=int(d.get("total_trades", 0)),
                             total_wins=int(d.get("total_wins", 0)),
                             total_pnl=float(d.get("total_pnl", 0.0)),
@@ -227,74 +335,14 @@ class StrategyBandit:
 
         return bandit
 
-    def initial_weights(self) -> dict[str, float]:
-        """Return equal starting weights across all configured arms."""
-        n_arms = len(self.arms)
-        if n_arms == 0:
-            return {}
-        w = round(1.0 / n_arms, 4)
-        weights = {name: w for name in self.arms}
-        diff = round(1.0 - sum(weights.values()), 4)
-        if diff != 0.0 and weights:
-            last_key = list(weights.keys())[-1]
-            weights[last_key] = round(weights[last_key] + diff, 4)
-        return weights
-
-    def update(self, strategy_name: str, won: bool, pnl: float = 0.0) -> None:
-        """Update arm prior with new trade outcome."""
-        if strategy_name not in self.arms:
-            self.arms[strategy_name] = BanditArm(strategy_name=strategy_name)
-
-        arm = self.arms[strategy_name]
-        # Decay previous observations slightly to favor recent regime
-        arm.alpha = max(1.0, arm.alpha * self.decay_factor)
-        arm.beta = max(1.0, arm.beta * self.decay_factor)
-
-        if won:
-            arm.alpha += 1.0
-            arm.total_wins += 1
-        else:
-            arm.beta += 1.0
-
-        arm.total_trades += 1
-        arm.total_pnl += pnl
-
-    def sample_weights(self) -> dict[str, float]:
-        """
-        Draw Thompson samples and return normalized, bounded weights.
-        """
-        samples: dict[str, float] = {}
-        for name, arm in self.arms.items():
-            # Sample theta ~ Beta(alpha, beta)
-            sample = float(self.rng.beta(arm.alpha, arm.beta))
-            samples[name] = max(0.01, sample)
-
-        total_sample = sum(samples.values())
-        norm_samples = {name: s / total_sample for name, s in samples.items()}
-
-        # Allocate exploration floor first, then distribute remaining budget proportionally
-        n_arms = len(self.arms)
-        effective_floor = min(self.min_weight, 1.0 / n_arms) if n_arms > 0 else 0.0
-        floor_budget = n_arms * effective_floor
-        remaining_budget = max(0.0, 1.0 - floor_budget)
-
-        allocated: dict[str, float] = {}
-        for name, p in norm_samples.items():
-            w = effective_floor + (remaining_budget * p)
-            allocated[name] = min(self.max_weight, w)
-
-        tot = sum(allocated.values())
-        final_weights = {name: round(w / tot, 4) for name, w in allocated.items()}
-        return final_weights
-
     def get_stats(self) -> dict[str, Any]:
         """Return overview of all arms."""
         return {
             name: {
-                "alpha": round(arm.alpha, 2),
-                "beta": round(arm.beta, 2),
+                "mean_r": round(arm.mean_r, 4),
+                "var_r": round(arm.var_r, 4),
+                "n_obs": round(arm.n_obs, 2),
                 "total_trades": arm.total_trades,
-                "win_rate": round(arm.win_rate, 4),
                 "total_pnl": round(arm.total_pnl, 2),
             }
             for name, arm in self.arms.items()

@@ -352,10 +352,28 @@ class DashboardDataAccess:
             return []
 
     def get_learning_changes(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Fetch parameter adaptation and rollback records from learner_history."""
+        """Fetch parameter adaptation and rollback records from param_changes (or fallback to learner_history)."""
         try:
             with get_db_session() as session:
                 rows = (
+                    session.execute(
+                        text(
+                            "SELECT id, run_id, param_name as param, before_version, after_version, "
+                            "before_value as old_val, after_value as new_val, reason, "
+                            "n_trades, n_days, improvement_r, ci_low, ci_high, "
+                            "bound_check_passed, rollback_pointer, created_at as timestamp "
+                            "FROM param_changes ORDER BY created_at DESC LIMIT :lim"
+                        ),
+                        {"lim": limit},
+                    )
+                    .mappings()
+                    .all()
+                )
+                if rows:
+                    return [dict(r) for r in rows]
+
+                # Fallback to legacy learner_history
+                legacy_rows = (
                     session.execute(
                         text(
                             "SELECT id, param_name as param, param_scope, old_val, new_val, "
@@ -367,10 +385,10 @@ class DashboardDataAccess:
                     .mappings()
                     .all()
                 )
-                if rows:
-                    return [dict(r) for r in rows]
+                if legacy_rows:
+                    return [dict(r) for r in legacy_rows]
         except Exception as exc:
-            logger.debug("Failed fetching learner history from DB: %s", exc)
+            logger.debug("Failed fetching param_changes from DB: %s", exc)
 
         return [
             {

@@ -213,7 +213,11 @@ def test_learner_refuses_commit_on_zero_strategy_weight_or_missing_rr():
             mock_db.return_value.__enter__.return_value = mock_sess
 
             # Use an active weekday for trade_date
-            res = asyncio.run(orchestrator.run_once(trade_date=date(2026, 11, 2)))
+            coro = orchestrator.run_once(trade_date=date(2026, 11, 2))
+            try:
+                coro.send(None)
+            except StopIteration as e:
+                res = e.value
 
             mock_commit.assert_not_called()
             assert res.get("status") == "UNCHANGED"
