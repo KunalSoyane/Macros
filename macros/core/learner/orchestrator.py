@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from config import settings
 from core.data.db import get_db_session
@@ -28,6 +28,7 @@ from core.data.models import (
     LearnerRun,
     ParamsVersion,
     Prediction,
+    Trade,
 )
 from core.learner.bandit import StrategyBandit
 from core.learner.idle_backtester import IdleBacktester
@@ -50,19 +51,93 @@ class LearnerOrchestrator:
         self.grid_optimizer = GridOptimizer()
         self.idle_backtester = IdleBacktester()
 
-    async def run_once(self) -> dict[str, Any]:
-        """Execute one complete post-market learning cycle."""
+    async def run_once(self, trade_date: date | None = None) -> dict[str, Any]:
+        """Execute one complete post-market learning cycle with idempotency and session checks."""
         run_id = uuid.uuid4().hex
         run_start = datetime.now(UTC)
-        result: dict[str, Any] = {"run_id": run_id, "status": "PENDING"}
-        logger.info("LearnerOrchestrator: starting post-market run %s", run_id)
+        trade_date = trade_date or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        result: dict[str, Any] = {"run_id": run_id, "run_date": str(trade_date), "status": "PENDING"}
+        logger.info("LearnerOrchestrator: starting post-market run %s for trade_date=%s", run_id, trade_date)
 
         try:
+            # ── Step 0a: Idempotency & Advisory Lock ───────────────
+            try:
+                with get_db_session() as sess:
+                    existing = sess.execute(
+                        select(LearnerRun).where(LearnerRun.run_date == trade_date)
+                    ).scalar_one_or_none()
+                    if existing:
+                        logger.info(
+                            "LearnerOrchestrator: run already completed for %s (id=%d status=%s) — skipping",
+                            trade_date,
+                            existing.id,
+                            existing.status,
+                        )
+                        return {**result, "status": "SKIPPED_ALREADY_RUN", "notes": f"Run already exists for {trade_date}"}
+
+                    # Attempt PostgreSQL transaction-level advisory lock
+                    try:
+                        lock_acquired = sess.execute(
+                            text("SELECT pg_try_advisory_xact_lock(hashtext('macros_learner_run'))")
+                        ).scalar()
+                        if lock_acquired is False:
+                            logger.warning("LearnerOrchestrator: advisory lock held by another process — aborting")
+                            return {**result, "status": "LOCKED", "notes": "Advisory lock held"}
+                    except Exception as lock_err:
+                        logger.debug("Advisory lock bypassed (e.g. SQLite / unsupported): %s", lock_err)
+            except Exception as db_init_err:
+                logger.debug("Idempotency DB check skipped/mocked: %s", db_init_err)
+
+            # ── Step 0b: Non-trading session check ─────────────────
+            is_weekend = trade_date.weekday() >= 5
+            # Official NSE Holidays 2026 (Source: https://www.nseindia.com/resources/exchange-communication-trading-holidays)
+            NSE_HOLIDAYS_2026: set[date] = {
+                date(2026, 1, 26), date(2026, 3, 3), date(2026, 3, 27),
+                date(2026, 4, 3), date(2026, 4, 14), date(2026, 5, 1),
+                date(2026, 11, 10), date(2026, 11, 24), date(2026, 12, 25),
+            }
+            is_holiday = trade_date in NSE_HOLIDAYS_2026
+
+            has_session_data = False
+            try:
+                with get_db_session() as sess:
+                    t_cnt = sess.execute(
+                        select(func.count(Trade.id)).where(func.date(Trade.entry_ts) == trade_date)
+                    ).scalar() or 0
+                    c_cnt = sess.execute(
+                        select(func.count(Candle.id)).where(func.date(Candle.ts) == trade_date)
+                    ).scalar() or 0
+                    has_session_data = (t_cnt > 0 or c_cnt > 0)
+            except Exception as d_exc:
+                logger.debug("Session data check exception (e.g. mock DB): %s", d_exc)
+                has_session_data = False
+
+            if is_weekend or is_holiday or not has_session_data:
+                skip_reason = (
+                    "Weekend" if is_weekend else (
+                        "Official NSE Holiday" if is_holiday else "No stored candles/trades for date"
+                    )
+                )
+                logger.info(
+                    "LearnerOrchestrator: %s is a non-trading or zero-data session (%s) — outcome=skipped_no_session",
+                    trade_date,
+                    skip_reason,
+                )
+                self._write_run_row(
+                    run_id=run_id,
+                    run_date=trade_date,
+                    run_start=run_start,
+                    status="skipped_no_session",
+                    notes=f"Skipped non-trading session: {skip_reason}",
+                )
+                return {**result, "status": "skipped_no_session", "notes": skip_reason}
+
             # ── Step 1: Cooldown check ──────────────────────────────
             if self._in_cooldown():
                 logger.info("LearnerOrchestrator: currently in cooldown - skipping run %s", run_id)
                 self._write_run_row(
                     run_id=run_id,
+                    run_date=trade_date,
                     run_start=run_start,
                     status="SKIPPED",
                     notes="Learner cooldown active",
@@ -173,6 +248,7 @@ class LearnerOrchestrator:
             # ── Step 9: Write audit record in learner_runs ───────────
             self._write_run_row(
                 run_id=run_id,
+                run_date=trade_date,
                 run_start=run_start,
                 trades_window=len(r_series),
                 rolling_mean_r=decision.rolling_mean_r,
@@ -195,7 +271,7 @@ class LearnerOrchestrator:
 
         except Exception as exc:
             logger.error("LearnerOrchestrator: cycle execution FAILED: %s", exc, exc_info=True)
-            self._write_run_row(run_id=run_id, run_start=run_start, status="FAILED", notes=str(exc))
+            self._write_run_row(run_id=run_id, run_date=trade_date, run_start=run_start, status="FAILED", notes=str(exc))
             result = {**result, "status": "FAILED", "error": str(exc)}
 
         return result
@@ -418,8 +494,10 @@ class LearnerOrchestrator:
     def _write_run_row(self, run_id: str, run_start: datetime, **kwargs: Any) -> None:
         try:
             with get_db_session() as sess:
+                run_date = kwargs.pop("run_date", None) or run_start.date()
                 row = LearnerRun(
                     run_id=run_id,
+                    run_date=run_date,
                     triggered_at=run_start,
                     completed_at=datetime.now(UTC),
                     **{k: v for k, v in kwargs.items() if k in LearnerRun.__table__.columns.keys()},

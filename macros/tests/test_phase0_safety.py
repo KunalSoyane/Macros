@@ -17,6 +17,7 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from unittest.mock import MagicMock, patch
 from _pytest.outcomes import Failed
 import pytest
@@ -207,9 +208,12 @@ def test_learner_refuses_commit_on_zero_strategy_weight_or_missing_rr():
              patch("core.learner.orchestrator.get_db_session") as mock_db:
 
             mock_sess = MagicMock()
+            mock_sess.execute.return_value.scalar_one_or_none.return_value = None
+            mock_sess.execute.return_value.scalar.return_value = 10  # Stored session data exists
             mock_db.return_value.__enter__.return_value = mock_sess
 
-            res = asyncio.run(orchestrator.run_once())
+            # Use an active weekday for trade_date
+            res = asyncio.run(orchestrator.run_once(trade_date=date(2026, 11, 2)))
 
             mock_commit.assert_not_called()
             assert res.get("status") == "UNCHANGED"
