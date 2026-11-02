@@ -168,13 +168,18 @@ def test_startup_config_dump_contains_no_sensitive_keys():
 # ─────────────────────────────────────────────────────────────────────────────
 def test_startup_config_sanity_report_flags_discrepancies():
     """get_startup_config_sanity_report() must flag capital divergences, IP placeholder, etc."""
-    report = get_startup_config_sanity_report()
-    flags = report["flags"]
+    with _FrozenPatch(settings, "START_CAPITAL_INR", 10000.0), \
+         _FrozenPatch(settings, "DAILY_LOSS_LIMIT_INR", 1000.0), \
+         _FrozenPatch(settings, "EQUITY_FLOOR_INR", 8000.0), \
+         _FrozenPatch(settings, "UPSTOX_WHITELISTED_IP", "0.0.0.0"), \
+         _FrozenPatch(settings, "QUOTE_MAX_AGE_SEC", 600):
+        report = get_startup_config_sanity_report()
+        flags = report["flags"]
 
-    assert any("START_CAPITAL_INR" in f for f in flags)
-    assert any("DAILY_LOSS_LIMIT_INR" in f for f in flags)
-    assert any("EQUITY_FLOOR_INR" in f for f in flags)
-    assert any("ACTIVE_QUOTE_MAX_AGE_SEC" in f for f in flags)
+        assert any("START_CAPITAL_INR" in f for f in flags)
+        assert any("DAILY_LOSS_LIMIT_INR" in f for f in flags)
+        assert any("EQUITY_FLOOR_INR" in f for f in flags)
+        assert any("ACTIVE_QUOTE_MAX_AGE_SEC" in f for f in flags)
 
 
 def test_learner_refuses_commit_on_zero_strategy_weight_or_missing_rr():
