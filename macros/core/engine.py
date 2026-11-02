@@ -317,6 +317,12 @@ class TradingEngine:
         # Step 2: Screen universe and generate technical indicator snapshots
         raw_proposals: list[Proposal] = []
         for inst in DEFAULT_ACTIVE_INSTRUMENTS:
+            # Skip disabled segments according to configuration flags
+            if inst.get("segment") == "CRYPTO" and not getattr(settings, "CRYPTO_ENABLED", False):
+                continue
+            if inst.get("segment") == "EQUITY" and not getattr(settings, "INTRADAY_ENABLED", True):
+                continue
+
             sym = inst["symbol"]
             sector = inst["sector"]
             base_p = inst["price"]
