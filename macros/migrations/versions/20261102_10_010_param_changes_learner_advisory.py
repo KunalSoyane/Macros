@@ -1,6 +1,6 @@
 """Add param_changes and learner_advisory tables, run_date to learner_runs, and realized R columns.
 
-Revision ID: 010_param_changes_learner_advisory
+Revision ID: 010_param_changes_advisory
 Revises: 009_self_tuning_schema
 Create Date: 2026-11-02 17:25:00
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision: str = "010_param_changes_learner_advisory"
+revision: str = "010_param_changes_advisory"
 down_revision: str | None = "009_self_tuning_schema"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
