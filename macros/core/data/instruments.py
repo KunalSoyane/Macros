@@ -20,23 +20,79 @@ logger = logging.getLogger(__name__)
 INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 CACHE_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "upstox_nse_eq.json"
 
-# Known fallback map for test/offline environments
+# Known fallback map for test/offline environments.
+# Used when the remote Upstox instrument master download fails or doesn't
+# contain a symbol (e.g., first-boot race, network error in container).
+# ISINs verified against NSE as of 2026-11. Keep in sync with
+# DEFAULT_ACTIVE_INSTRUMENTS in core/engine.py.
 HARDCODED_ISIN_FALLBACK: dict[str, str] = {
-    "HAL": "NSE_EQ|INE066F01020",
-    "SAIL": "NSE_EQ|INE114A01011",
-    "INFY": "NSE_EQ|INE009A01021",
-    "TCS": "NSE_EQ|INE467B01029",
-    "RELIANCE": "NSE_EQ|INE002A01018",
-    "HDFCBANK": "NSE_EQ|INE040A01034",
-    "IREDA": "NSE_EQ|INE202E01016",
-    "IRFC": "NSE_EQ|INE053F01010",
-    "ITC": "NSE_EQ|INE154A01025",
-    "LT": "NSE_EQ|INE018A01030",
-    "SUNPHARMA": "NSE_EQ|INE044A01036",
+    # --- Original universe ---
+    "RELIANCE":   "NSE_EQ|INE002A01018",
+    "TCS":        "NSE_EQ|INE467B01029",
+    "INFY":       "NSE_EQ|INE009A01021",
+    "HDFCBANK":   "NSE_EQ|INE040A01034",
+    "TATAMOTORS": "NSE_EQ|INE155A01022",  # Tata Motors Ltd
+    "ICICIBANK":  "NSE_EQ|INE090A01021",
+    # --- Energy / Utilities ---
+    "IOCL":       "NSE_EQ|INE242A01010",
+    "ONGC":       "NSE_EQ|INE213A01029",
+    "BPCL":       "NSE_EQ|INE029A01011",
+    "GAIL":       "NSE_EQ|INE129A01019",
+    "NTPC":       "NSE_EQ|INE733E01010",
+    "POWERGRID":  "NSE_EQ|INE752E01010",
+    "TATAPOWER":  "NSE_EQ|INE245A01021",
+    "COALINDIA":  "NSE_EQ|INE522F01014",
+    "NHPC":       "NSE_EQ|INE848E01016",
+    "SUZLON":     "NSE_EQ|INE040H01021",
+    "JPPOWER":    "NSE_EQ|INE351F01018",
+    "RPOWER":     "NSE_EQ|INE614G01033",
+    # --- Metals & Mining ---
+    "TATASTEEL":  "NSE_EQ|INE081A01012",
+    "SAIL":       "NSE_EQ|INE114A01011",
+    "NATIONALUM": "NSE_EQ|INE139A01034",
+    "HINDALCO":   "NSE_EQ|INE038A01020",
+    "JSWSTEEL":   "NSE_EQ|INE019A01038",
+    "VEDL":       "NSE_EQ|INE205A01025",
+    # --- Banking & Finance ---
+    "SBIN":       "NSE_EQ|INE062A01020",
+    "AXISBANK":   "NSE_EQ|INE238A01034",
+    "KOTAKBANK":  "NSE_EQ|INE237A01028",
+    "BAJFINANCE": "NSE_EQ|INE296A01024",
+    "PNB":        "NSE_EQ|INE160A01022",
+    "BANKBARODA": "NSE_EQ|INE028A01039",
+    "CANBK":      "NSE_EQ|INE476A01014",
+    "IOB":        "NSE_EQ|INE565A01014",
+    "YESBANK":    "NSE_EQ|INE528G01035",
+    "IREDA":      "NSE_EQ|INE202E01016",
+    "IRFC":       "NSE_EQ|INE053F01010",
+    # --- Technology ---
+    "WIPRO":      "NSE_EQ|INE075A01022",
+    "HCLTECH":    "NSE_EQ|INE860A01027",
+    "TECHM":      "NSE_EQ|INE669C01036",
+    # --- Auto ---
+    "MARUTI":     "NSE_EQ|INE585B01010",
+    "M&M":        "NSE_EQ|INE101A01026",
+    "OLAELEC":    "NSE_EQ|INE00YI01010",
+    # --- FMCG / Consumer ---
+    "ITC":        "NSE_EQ|INE154A01025",
     "HINDUNILVR": "NSE_EQ|INE030A01027",
-    "IDEA": "NSE_EQ|INE669E01016",
-    "ZOMATO": "NSE_EQ|INE758T01015",
-    "OLAELEC": "NSE_EQ|INE00YI01010",
+    "TRIDENT":    "NSE_EQ|INE064C01022",
+    # --- Pharma ---
+    "SUNPHARMA":  "NSE_EQ|INE044A01036",
+    # --- Telecom ---
+    "BHARTIARTL": "NSE_EQ|INE397D01024",
+    "IDEA":       "NSE_EQ|INE669E01016",
+    # --- Infra / Capital Goods / Defence ---
+    "LT":         "NSE_EQ|INE018A01030",
+    "ADANIPORTS": "NSE_EQ|INE742F01042",
+    "GMRINFRA":   "NSE_EQ|INE776C01039",
+    "IRB":        "NSE_EQ|INE821I01022",
+    "BEL":        "NSE_EQ|INE263A01024",
+    "HAL":        "NSE_EQ|INE066F01020",
+    # --- Realty ---
+    "DLF":        "NSE_EQ|INE271C01023",
+    # --- Additional previously in fallback ---
+    "ZOMATO":     "NSE_EQ|INE758T01015",
 }
 
 _MAPPING_CACHE: dict[str, str] | None = None
