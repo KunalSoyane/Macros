@@ -301,10 +301,50 @@ class TradingEngine:
         except Exception as exc:
             logger.warning("Could not refresh strategy parameters from DB: %s (keeping current instances)", exc)
 
+    @staticmethod
+    def _is_market_open() -> bool:
+        """
+        Returns True only during NSE intraday trading hours on weekdays.
+        NSE sessions: Mon–Fri, 09:15–15:30 IST.
+        We add a 2-minute buffer at open (09:13) to allow pre-open data to settle,
+        and a 5-minute buffer after close (15:35) to catch the last completed bars.
+        """
+        IST = timezone(timedelta(hours=5, minutes=30))
+        now_ist = datetime.now(IST)
+        # weekday(): 0=Mon … 4=Fri, 5=Sat, 6=Sun
+        if now_ist.weekday() >= 5:
+            return False
+        market_open  = now_ist.replace(hour=9,  minute=13, second=0, microsecond=0)
+        market_close = now_ist.replace(hour=15, minute=35, second=0, microsecond=0)
+        return market_open <= now_ist <= market_close
+
     def run_cycle(self) -> dict[str, Any]:
         """Execute one complete 5-minute decision, screening, and research cycle."""
         cycle_id = f"cycle_{int(time.time())}"
         cycle_start = time.time()
+
+        # ── Market-hours guard ────────────────────────────────────────────────
+        # Skip the full 40-symbol Upstox scan outside NSE hours (weekends,
+        # public holidays, pre-open, post-close) to avoid burning API quota.
+        if settings.MACROS_ENV != "dev" and not self._is_market_open():
+            IST = timezone(timedelta(hours=5, minutes=30))
+            now_ist = datetime.now(IST)
+            logger.info(
+                "⏸ Market closed — skipping scan cycle %s [%s IST, weekday=%d]",
+                cycle_id, now_ist.strftime("%H:%M"), now_ist.weekday(),
+            )
+            return {
+                "cycle_id": cycle_id,
+                "status": "MARKET_CLOSED",
+                "reason": "Outside NSE trading hours (Mon–Fri 09:13–15:35 IST)",
+                "proposals_generated": 0,
+                "proposals_enriched": 0,
+                "proposals_selected": 0,
+                "orders_approved": 0,
+                "duration_sec": round(time.time() - cycle_start, 3),
+            }
+        # ─────────────────────────────────────────────────────────────────────
+
         logger.info("══════════════════════════════════════════════════════════════════════")
         logger.info("▶ STARTING AUTONOMOUS DECISION CYCLE: %s", cycle_id)
         logger.info("══════════════════════════════════════════════════════════════════════")
