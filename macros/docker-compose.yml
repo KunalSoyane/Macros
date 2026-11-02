@@ -129,23 +129,12 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
-    env_file: .env
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
-      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
-      UPSTOX_SECRET: ${UPSTOX_SECRET}
-      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
-      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
-      GROQ_API_KEY: ${GROQ_API_KEY}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      FREELLM_API_KEY: ${FREELLM_API_KEY}
-      FREELLM_BASE_URL: ${FREELLM_BASE_URL:-http://host.docker.internal:3001/v1}
-      FREELLM_MODEL: ${FREELLM_MODEL:-auto}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

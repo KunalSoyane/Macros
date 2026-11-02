@@ -267,6 +267,10 @@ class Settings(BaseSettings):
         default=False,
         description="Explicit master arming switch required to execute real orders when MACROS_ENV=live.",
     )
+    LIVE_PHASE_L_CONFIRMED: bool = Field(
+        default=False,
+        description="Phase L final confirmation switch required for real broker orders to execute.",
+    )
     UPSTOX_ORDER_TYPE: str = Field(
         default="LIMIT",
         description="Default order type for live Upstox orders (LIMIT or MARKET).",
@@ -493,18 +497,151 @@ def redact_value(value: Any) -> str:
     return "***REDACTED***"
 
 
-# ── Startup banner (logged by each service, never prints secrets) ─────────────
+# ── Startup banner allow-list (strictly non-sensitive keys only) ──────────────
+
+SAFE_STARTUP_CONFIG_ALLOWLIST: tuple[str, ...] = (
+    "MACROS_ENV",
+    "INTRADAY_ENABLED",
+    "MULTIDAY_ENABLED",
+    "CRYPTO_ENABLED",
+    "CRYPTO_MAX_LEVERAGE",
+    "STRATEGY_ORB_ENABLED",
+    "STRATEGY_VWAP_PULLBACK_ENABLED",
+    "STRATEGY_GAP_AND_GO_ENABLED",
+    "STRATEGY_SECTOR_RS_ENABLED",
+    "STRATEGY_SQUEEZE_BREAKOUT_ENABLED",
+    "STRATEGY_MEAN_REVERSION_ENABLED",
+    "STRATEGY_DONCHIAN_BREAKOUT_ENABLED",
+    "START_CAPITAL_INR",
+    "DAILY_LOSS_LIMIT_INR",
+    "EQUITY_FLOOR_INR",
+    "MAX_LEVERAGE",
+    "MAX_RISK_PER_TRADE_PCT",
+    "MAX_OPEN_POSITIONS",
+    "SECTOR_RISK_BUDGET_PCT",
+    "MAX_COST_R",
+    "CYCLE_SECONDS",
+    "MONITOR_SECONDS",
+    "ACTIVE_QUOTE_MAX_AGE_SEC",
+    "SECTOR_REEVAL_MIN",
+    "ENTRY_CUTOFF_IST",
+    "INTRADAY_SQUAREOFF_IST",
+    "SCAN_TOP_N",
+    "PROPOSALS_PER_CYCLE",
+    "SELECTED_PER_CYCLE",
+    "MAX_ORDERS_PER_SEC",
+    "LIVE_TRADING_ARMED",
+    "LIVE_PHASE_L_CONFIRMED",
+    "UPSTOX_ORDER_TYPE",
+    "UPSTOX_POLL_TIMEOUT_SEC",
+    "LLM_SCORE_INFLUENCE_CAP",
+    "LEARN_MIN_TRADES",
+    "ROLLBACK_TOLERANCE",
+    "ROLLBACK_WINDOW_TRADES",
+    "ROLLBACK_ABS_TOLERANCE_R",
+    "PARAM_DRIFT_CAP_PCT",
+    "LEARNER_COOLDOWN_DAYS",
+    "MAX_TRADES_PER_DAY",
+    "SHADOW_WEIGHT",
+    "PARAM_CONSTRAINTS",
+    "PARAM_BOUNDS",
+    "TIMEFRAME_MODE",
+    "TIMEFRAME_DEFAULT",
+    "ALLOWED_TIMEFRAMES",
+    "SANITY_MAX_DEVIATION_PCT",
+    "REACH_QUANTILE",
+    "FEE_VIABILITY_K",
+    "TF_MIN_DAYS",
+    "TF_MIN_TRADES",
+    "TF_SWITCH_MARGIN_R",
+    "TF_COOLDOWN_DAYS",
+)
+
+FORBIDDEN_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "KEY", "SECRET", "TOKEN", "PIN", "PASSWORD", "TOTP", "URL"
+)
+
 
 def log_startup_config() -> dict[str, Any]:
-    """Return a safe dict of non-secret config values suitable for INFO logging."""
+    """Return a safe dict of non-secret config values suitable for INFO logging via strict allow-list."""
     safe: dict[str, Any] = {}
-    for name in Settings.model_fields:
-        if is_secret_field(name):
-            safe[name] = redact_value(None)
-        else:
+    for name in SAFE_STARTUP_CONFIG_ALLOWLIST:
+        # Extra safety check: reject any key matching forbidden sensitive substrings
+        if any(bad in name.upper() for bad in FORBIDDEN_KEY_SUBSTRINGS):
+            continue
+        if hasattr(settings, name):
             safe[name] = getattr(settings, name)
     safe["_loaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return safe
+
+
+def get_startup_config_sanity_report() -> dict[str, Any]:
+    """Inspects effective configuration against owner design targets and flags discrepancies."""
+    flags: list[str] = []
+
+    # 1. Capital and risk limit checks vs owner design targets (1000 / 100 / 800)
+    if settings.START_CAPITAL_INR != 1000.0:
+        flags.append(f"START_CAPITAL_INR={settings.START_CAPITAL_INR} (DIFFERS FROM DESIGN 1000.0 - owner to confirm)")
+    if settings.DAILY_LOSS_LIMIT_INR != 100.0:
+        flags.append(f"DAILY_LOSS_LIMIT_INR={settings.DAILY_LOSS_LIMIT_INR} (DIFFERS FROM DESIGN 100.0 - owner to confirm)")
+    if settings.EQUITY_FLOOR_INR != 800.0:
+        flags.append(f"EQUITY_FLOOR_INR={settings.EQUITY_FLOOR_INR} (DIFFERS FROM DESIGN 800.0 - owner to confirm)")
+
+    # 2. IP Whitelist check
+    ip = getattr(settings, "UPSTOX_WHITELISTED_IP", "")
+    if ip in ("0.0.0.0", "127.0.0.1", ""):
+        flags.append(f"UPSTOX_WHITELISTED_IP={ip} (PLACEHOLDER - live trading blocked)")
+
+    # 3. Dual quote age keys notice
+    flags.append(
+        "QUOTE_MAX_AGE_SEC & ACTIVE_QUOTE_MAX_AGE_SEC: Sniper reads only ACTIVE_QUOTE_MAX_AGE_SEC (exec/position_manager.py:288,490)"
+    )
+
+    # 4. Check active bounds vs proposed
+    active_bounds = dict(settings.PARAM_BOUNDS)
+    if active_bounds.get("strategy_weight", (0.0, 1.0))[0] <= 0.0:
+        flags.append("PARAM_BOUNDS.strategy_weight allows 0.0 lower bound (looser than proposed 0.05)")
+
+    active_constraints = dict(settings.PARAM_CONSTRAINTS)
+    if "rr_ge_2" not in active_constraints and not any("2.0" in expr and "tp" in expr for expr in active_constraints.values()):
+        flags.append("PARAM_CONSTRAINTS lacks explicit tp >= 2.0 * sl rule (proposed in PARAM_CONSTRAINTS_PROPOSED)")
+
+    return {
+        "flags": flags,
+        "effective_safety_values": {
+            "MACROS_ENV": settings.MACROS_ENV,
+            "LIVE_TRADING_ARMED": settings.LIVE_TRADING_ARMED,
+            "LIVE_PHASE_L_CONFIRMED": getattr(settings, "LIVE_PHASE_L_CONFIRMED", False),
+            "START_CAPITAL_INR": settings.START_CAPITAL_INR,
+            "DAILY_LOSS_LIMIT_INR": settings.DAILY_LOSS_LIMIT_INR,
+            "EQUITY_FLOOR_INR": settings.EQUITY_FLOOR_INR,
+            "UPSTOX_WHITELISTED_IP": settings.UPSTOX_WHITELISTED_IP,
+            "ACTIVE_QUOTE_MAX_AGE_SEC": getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60),
+        },
+    }
+
+
+# ── Proposed Bounds & Constraints (Read-Only Constants for Owner Review) ─────
+
+PARAM_BOUNDS_PROPOSED: dict[str, tuple[float, float]] = {
+    "strategy_weight": (0.05, 0.80),
+    "confidence_threshold": (0.45, 0.85),
+    "sl_multiplier": (0.8, 2.5),
+    "tp_multiplier": (1.6, 5.0),
+    "sizing_multiplier": (0.5, 2.0),
+}
+
+PARAM_CONSTRAINTS_PROPOSED: dict[str, str] = {
+    "rr_ge_2": "tp_multiplier >= 2.0 * sl_multiplier",
+}
+
+# ── Scheduler & Learner Tunables (Read-Only Defaults) ─────────────────────────
+LEARNER_RUN_TIME_IST: str = "15:45"
+ROLLBACK_MIN_DAYS: int = 5
+GRID_MIN_IMPROVEMENT_R: float = 0.15
+GRID_MIN_DAYS: int = 10
+GRID_MIN_TRADES: int = 30
+BANDIT_MIN_WEIGHT: float = 0.05
 
 
 # Module-level read-only exports for convenience
@@ -519,4 +656,6 @@ TF_MIN_TRADES = settings.TF_MIN_TRADES
 TF_SWITCH_MARGIN_R = settings.TF_SWITCH_MARGIN_R
 TF_COOLDOWN_DAYS = settings.TF_COOLDOWN_DAYS
 ACTIVE_QUOTE_MAX_AGE_SEC = settings.ACTIVE_QUOTE_MAX_AGE_SEC
+LIVE_PHASE_L_CONFIRMED = getattr(settings, "LIVE_PHASE_L_CONFIRMED", False)
+
 

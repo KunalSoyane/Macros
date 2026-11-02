@@ -125,11 +125,31 @@ class LearnerOrchestrator:
                 self._revert_to_previous_version()
                 status = "ROLLED_BACK"
                 new_ver = None
+            elif grid_proposal is not None:
+                # Check safety constraints before committing any parameter changes
+                bounds = dict(settings.PARAM_BOUNDS)
+                constraints = dict(settings.PARAM_CONSTRAINTS)
+                sw_min = bounds.get("strategy_weight", (0.0, 1.0))[0]
+                has_rr_constraint = "rr_ge_2" in constraints or any(
+                    "2.0" in expr and "tp" in expr for expr in constraints.values()
+                )
+                if sw_min <= 0.0 or not has_rr_constraint:
+                    refusal_reasons: list[str] = []
+                    if sw_min <= 0.0:
+                        refusal_reasons.append(f"strategy_weight allows 0.0 ({sw_min})")
+                    if not has_rr_constraint:
+                        refusal_reasons.append("PARAM_CONSTRAINTS lacks tp >= 2.0 * sl rule")
+                    refusal_msg = "Learner safety refusal: " + "; ".join(refusal_reasons)
+                    logger.warning("LearnerOrchestrator: %s — parameter commit refused", refusal_msg)
+                    status = "UNCHANGED"
+                    new_ver = active_version.version if active_version else 1
+                else:
+                    new_params = self._build_new_params(grid_proposal)
+                    new_ver = self._commit_new_version(new_params, decision, r_series)
+                    status = "APPLIED"
             else:
-                # Commit updated parameters if proposed, or record stable state
-                new_params = self._build_new_params(grid_proposal)
-                new_ver = self._commit_new_version(new_params, decision, r_series)
-                status = "APPLIED" if grid_proposal is not None else "UNCHANGED"
+                status = "UNCHANGED"
+                new_ver = active_version.version if active_version else 1
 
                 # ── Step 7: Advisory idle backtest ───────────────────
                 try:

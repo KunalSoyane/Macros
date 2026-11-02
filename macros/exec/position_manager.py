@@ -114,11 +114,9 @@ class PositionManager:
         self.alerter = alerter or DiscordAlerter()
         if broker is not None:
             self.broker = broker
-        elif getattr(settings, "MACROS_ENV", "paper") == "live":
-            from exec.upstox_broker import UpstoxLiveBroker
-            self.broker = UpstoxLiveBroker(redis_client=self.r, alerter=self.alerter)
         else:
-            self.broker = PaperBroker(alerter=self.alerter)
+            from exec.broker_factory import get_broker
+            self.broker = get_broker(redis_client=self.r, alerter=self.alerter)
         self.killswitch = KillSwitchMonitor(redis_client=self.r)
         self.sl_tiering = DEFAULT_SL_TIERING
 
@@ -285,7 +283,7 @@ class PositionManager:
         Fetch latest market price, candle high/low, source_ts, and stale flag.
         Returns: (live_price, high_price, low_price, source_ts, is_stale)
         """
-        max_age = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", getattr(settings, "QUOTE_MAX_AGE_SEC", 60))
+        max_age = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60)
         now_ts = time.time()
 
         # 1. Try Redis cached 5m candles
@@ -487,7 +485,7 @@ class PositionManager:
                 )
 
                 if is_stale:
-                    stale_limit = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", getattr(settings, "QUOTE_MAX_AGE_SEC", 60))
+                    stale_limit = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60)
                     log.warning(
                         "⚠️ STALE QUOTE for %s: quote age exceeds %ds (source_ts=%s). Skipping stops/TP evaluation.",
                         symbol,
