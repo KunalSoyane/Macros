@@ -108,11 +108,17 @@ class PositionManager:
         self,
         redis_client: redis.Redis | None = None,
         alerter: DiscordAlerter | None = None,
-        broker: PaperBroker | None = None,
+        broker: Any | None = None,
     ) -> None:
         self.r = redis_client or get_redis_client()
         self.alerter = alerter or DiscordAlerter()
-        self.broker = broker or PaperBroker()
+        if broker is not None:
+            self.broker = broker
+        elif getattr(settings, "MACROS_ENV", "paper") == "live":
+            from exec.upstox_broker import UpstoxLiveBroker
+            self.broker = UpstoxLiveBroker(redis_client=self.r, alerter=self.alerter)
+        else:
+            self.broker = PaperBroker(alerter=self.alerter)
         self.killswitch = KillSwitchMonitor(redis_client=self.r)
         self.sl_tiering = DEFAULT_SL_TIERING
 
@@ -150,6 +156,33 @@ class PositionManager:
                     pos = session.scalars(stmt).first()
                     if not pos or not pos.is_open:
                         return True, "Position already closed", exit_price
+
+                    # In live mode, execute the counter-order on Upstox first
+                    if getattr(settings, "MACROS_ENV", "paper") == "live" and hasattr(self.broker, "place_exit_order"):
+                        ok, exit_msg, live_exit_price = self.broker.place_exit_order(
+                            position_id=position_id,
+                            symbol=symbol,
+                            side=side,
+                            quantity=quantity,
+                            exit_price=exit_price,
+                            reason=reason,
+                            product=product,
+                            segment=segment,
+                        )
+                        if not ok:
+                            msg = f"Live exit order failed at broker: {exit_msg}"
+                            log.error("Live exit failed at broker for %s: %s (attempt %d/%d)", symbol, exit_msg, attempt + 1, max_retries)
+                            if attempt < max_retries - 1:
+                                time.sleep((attempt + 1) * 2)
+                                continue
+                            else:
+                                self.alerter.send_alert(
+                                    title=f"🚨 CRITICAL: Live Exit Order Failed for {symbol}",
+                                    message=f"Position #{position_id} {symbol} could not be closed at broker after {max_retries} attempts: {exit_msg}",
+                                    color=COLOR_RED,
+                                )
+                                return False, msg, exit_price
+                        exit_price = live_exit_price
 
                     # Compute fee & PnL
                     turnover = exit_price * quantity

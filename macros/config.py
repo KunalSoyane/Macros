@@ -262,6 +262,20 @@ class Settings(BaseSettings):
         description="Max orders per second to stay within exchange thresholds (proposed).",
     )
 
+    # Live trading safety controls
+    LIVE_TRADING_ARMED: bool = Field(
+        default=False,
+        description="Explicit master arming switch required to execute real orders when MACROS_ENV=live.",
+    )
+    UPSTOX_ORDER_TYPE: str = Field(
+        default="LIMIT",
+        description="Default order type for live Upstox orders (LIMIT or MARKET).",
+    )
+    UPSTOX_POLL_TIMEOUT_SEC: float = Field(
+        default=10.0,
+        description="Timeout for order placement and fill polling at Upstox.",
+    )
+
     # LLM influence ceiling
     LLM_SCORE_INFLUENCE_CAP: float = Field(
         default=0.20,
@@ -407,12 +421,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_live_requires_armed(self) -> Settings:
-        """Prevent live mode from being accidentally enabled."""
+        """Prevent live mode from being accidentally enabled without explicit arming."""
         if self.MACROS_ENV == "live":
-            raise ValueError(
-                "MACROS_ENV=live is not enabled in v1. "
-                "Set MACROS_ENV=paper or MACROS_ENV=dev."
-            )
+            if not self.LIVE_TRADING_ARMED:
+                raise ValueError(
+                    "MACROS_ENV=live is configured but LIVE_TRADING_ARMED is false. "
+                    "To execute real trades, set LIVE_TRADING_ARMED=true in .env. "
+                    "Otherwise, set MACROS_ENV=paper for simulated execution."
+                )
         return self
 
     @model_validator(mode="after")
@@ -438,6 +454,9 @@ class Settings(BaseSettings):
 
     def is_dev(self) -> bool:
         return self.MACROS_ENV == "dev"
+
+    def is_live(self) -> bool:
+        return self.MACROS_ENV == "live"
 
 
 # ── Module-level singleton ────────────────────────────────────────────────────

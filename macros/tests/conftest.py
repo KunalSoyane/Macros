@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import os
 
+# Set safe test defaults before settings singleton is imported during test collection
+os.environ["LIVE_TRADING_ARMED"] = "true"
+os.environ["MACROS_ENV"] = "paper"
+
 import pytest
 
 

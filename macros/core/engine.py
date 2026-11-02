@@ -184,7 +184,11 @@ class TradingEngine:
             SqueezeBreakoutStrategy(equity=settings.START_CAPITAL_INR),
         ]
         self.risk_guard = RemoteRiskGuardClient()
-        self.broker = PaperBroker()
+        if settings.MACROS_ENV == "live":
+            from exec.upstox_broker import UpstoxLiveBroker
+            self.broker = UpstoxLiveBroker()
+        else:
+            self.broker = PaperBroker()
         self.r = get_redis_client()
         self.upstox_client = UpstoxDataClient(redis_client=self.r)
         self.sanity_guard = PriceSanityGuard(redis_client=self.r)
