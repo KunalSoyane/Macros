@@ -18,11 +18,36 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
-from scipy import stats
+try:
+    from scipy import stats
+except ImportError:
+    stats = None
 
 from config import ROLLBACK_MIN_DAYS
 
 logger = logging.getLogger(__name__)
+
+# Standard Student-t one-sided 95% critical values table for df=1..30
+_T_95_TABLE: dict[int, float] = {
+    1: 6.3138, 2: 2.9200, 3: 2.3534, 4: 2.1318, 5: 2.0150,
+    6: 1.9432, 7: 1.8946, 8: 1.8595, 9: 1.8331, 10: 1.8125,
+    11: 1.7959, 12: 1.7823, 13: 1.7709, 14: 1.7613, 15: 1.7531,
+    16: 1.7459, 17: 1.7396, 18: 1.7341, 19: 1.7291, 20: 1.7247,
+    21: 1.7207, 22: 1.7171, 23: 1.7139, 24: 1.7109, 25: 1.7081,
+    26: 1.7056, 27: 1.7033, 28: 1.7011, 29: 1.6991, 30: 1.6973,
+}
+
+
+def _t_crit_95(df: int) -> float:
+    """Return Student-t critical value for one-sided 95% confidence interval."""
+    if stats is not None and hasattr(stats, "t"):
+        return float(stats.t.ppf(0.95, df=df))
+    if df in _T_95_TABLE:
+        return _T_95_TABLE[df]
+    if df > 30:
+        z = 1.6448536
+        return float(z + (z**3 + z) / (4.0 * df) + (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / (96.0 * df**2))
+    return 2.0
 
 
 @dataclass
@@ -178,7 +203,7 @@ class DualGateRollback:
 
         # 3. Student's t critical value for df = n_days - 1 (one-sided 95%)
         df = max(1, n_days - 1)
-        t_crit = float(stats.t.ppf(0.95, df=df))
+        t_crit = _t_crit_95(df)
 
         # Upper 95% Confidence Bound
         ucb_95 = delta_r + (t_crit * se_day)
