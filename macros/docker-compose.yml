@@ -120,6 +120,54 @@ services:
       timeout: 10s
       retries: 3
 
+  # ── macros-learner ──────────────────────────────────────────────────────────
+  macros-learner:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    command: ["python", "-m", "core.learner.main"]
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      FREELLM_API_KEY: ${FREELLM_API_KEY}
+      FREELLM_BASE_URL: ${FREELLM_BASE_URL:-http://host.docker.internal:3001/v1}
+      FREELLM_MODEL: ${FREELLM_MODEL:-auto}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "core.learner.health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2048M
+
   # ── risk-guard ───────────────────────────────────────────────────────────────
   risk-guard:
     build:

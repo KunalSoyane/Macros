@@ -25,8 +25,10 @@ async def main() -> None:
     logger.info('"config: %s"', log_startup_config())
 
     if settings.MACROS_ENV == "live":
-        logger.critical('"LIVE mode is not enabled in v1 — exiting"')
-        sys.exit(1)
+        if not settings.LIVE_TRADING_ARMED:
+            logger.critical('"LIVE mode blocked: LIVE_TRADING_ARMED is not set to true — exiting"')
+            sys.exit(1)
+        logger.warning('"⚠️ LIVE TRADING MODE IS ACTIVE — REAL ORDERS WILL BE ROUTED TO UPSTOX ⚠️"')
 
     logger.info('"macros-core active — launching autonomous TradingEngine"')
 
@@ -37,18 +39,7 @@ async def main() -> None:
         logger.error('"Failed to initialize TradingEngine: %s"', exc)
         engine = None
 
-    # Wire PostMarketScheduler to fire learner runs daily at 15:30 IST
-    try:
-        from core.learner.orchestrator import LearnerOrchestrator
-        from core.learner.scheduler import PostMarketScheduler
-
-        learner_orchestrator = LearnerOrchestrator()
-        post_market_scheduler = PostMarketScheduler(learner_orchestrator)
-        asyncio.create_task(post_market_scheduler.run())
-        logger.info('"PostMarketScheduler background task started"')
-    except Exception as exc:
-        logger.error('"Failed to launch PostMarketScheduler: %s"', exc)
-
+    # Note: Learner is now decoupled into standalone macros-learner container.
     cycle_interval = max(30, int(settings.CYCLE_SECONDS))
 
     is_cycle_running = False
