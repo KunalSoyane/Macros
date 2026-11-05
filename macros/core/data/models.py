@@ -460,3 +460,30 @@ class ParamChange(Base):
     )
 
 
+class ViabilityObservation(Base):
+    """Diagnostic observations of symbols evaluated against the fee-viability pre-screen gate."""
+
+    __tablename__ = "viability_observations"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    atr_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    branch: Mapped[str] = mapped_column(String(16), nullable=False)
+    stop_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    notional: Mapped[float] = mapped_column(Float, nullable=False)
+    fees: Mapped[float] = mapped_column(Float, nullable=False)
+    fee_R: Mapped[float] = mapped_column(Float, nullable=False)
+    reject_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    eval_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint("date", "symbol", "timeframe", name="uq_viability_obs_day_sym_tf"),
+    )
+
+

@@ -19,7 +19,7 @@ import logging
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select, text
@@ -28,7 +28,8 @@ from config import settings
 from core.analysis.indicators import compute_snapshot
 from core.analysis.regime import RegimeClassifier
 from core.data.db import get_db_session
-from core.data.models import Instrument, Position
+from core.data.models import EquitySnapshot, Instrument, Position, ViabilityObservation
+from core.data.router import resolve_data_client
 from core.research.calendar import MacroCalendar
 from core.research.devils_advocate import DevilsAdvocateAgent
 from core.research.enricher import EnrichedProposal, ProposalEnricher
@@ -191,10 +192,79 @@ class TradingEngine:
         self.broker = get_broker(redis_client=self.r, alerter=self.alerter)
         self.upstox_client = UpstoxDataClient(redis_client=self.r)
         self.coindcx_client = CoinDCXDataClient()
+        self.clients_map = {
+            "upstox": self.upstox_client,
+            "coindcx": self.coindcx_client,
+        }
         self.sanity_guard = PriceSanityGuard(redis_client=self.r)
         self.alerter = DiscordAlerter()
         # Step 0c: purge any contaminated crypto candle keys from Redis (once per process start).
         self._purge_contaminated_crypto_candles()
+
+    def _get_current_equity(self) -> float:
+        """Fetch latest equity snapshot from DB or fall back to START_CAPITAL_INR."""
+        try:
+            with get_db_session() as session:
+                snap = session.scalars(
+                    select(EquitySnapshot).order_by(EquitySnapshot.ts.desc()).limit(1)
+                ).first()
+                if snap and snap.equity and snap.equity > 0:
+                    return float(snap.equity)
+        except Exception as exc:
+            logger.debug("Could not read EquitySnapshot from DB: %s", exc)
+        return float(settings.START_CAPITAL_INR)
+
+    def _record_viability_observation(
+        self,
+        obs_date: date,
+        symbol: str,
+        exchange: str,
+        timeframe: str,
+        atr_pct: float,
+        branch: str,
+        stop_pct: float,
+        qty: int,
+        notional: float,
+        fees: float,
+        fee_R: float,
+        reject_reason: str,
+    ) -> None:
+        """Upsert a gate-rejected observation into viability_observations table."""
+        try:
+            with get_db_session() as session:
+                session.execute(
+                    text("""
+                        INSERT INTO viability_observations
+                            (date, symbol, exchange, timeframe, atr_pct, branch,
+                             stop_pct, qty, notional, fees, "fee_R", reject_reason,
+                             last_seen, eval_count, created_at)
+                        VALUES
+                            (:obs_date, :symbol, :exchange, :timeframe, :atr_pct, :branch,
+                             :stop_pct, :qty, :notional, :fees, :fee_R, :reject_reason,
+                             now(), 1, now())
+                        ON CONFLICT (date, symbol, timeframe)
+                        DO UPDATE SET
+                            "fee_R" = LEAST(EXCLUDED."fee_R", viability_observations."fee_R"),
+                            last_seen = EXCLUDED.last_seen,
+                            eval_count = viability_observations.eval_count + 1
+                    """),
+                    {
+                        "obs_date": obs_date,
+                        "symbol": symbol,
+                        "exchange": exchange,
+                        "timeframe": timeframe,
+                        "atr_pct": float(atr_pct),
+                        "branch": str(branch),
+                        "stop_pct": float(stop_pct),
+                        "qty": int(qty),
+                        "notional": float(notional),
+                        "fees": float(fees),
+                        "fee_R": float(fee_R),
+                        "reject_reason": str(reject_reason),
+                    },
+                )
+        except Exception as db_err:
+            logger.warning("Could not persist viability observation for %s: %s", symbol, db_err)
 
     def _purge_contaminated_crypto_candles(self) -> None:
         """Step 0c: One-time purge of contaminated crypto candle Redis keys at startup.
@@ -392,7 +462,12 @@ class TradingEngine:
         logger.info("Active research corpus: %d live headlines available for LLM analysis.", len(live_news))
 
         # Step 2: Screen universe and generate technical indicator snapshots
+        current_equity = self._get_current_equity()
         raw_proposals: list[Proposal] = []
+        scanned_count = 0
+        feed_failures = 0
+        first_failed_sym: str | None = None
+
         for inst in DEFAULT_ACTIVE_INSTRUMENTS:
             # Skip disabled segments according to configuration flags
             if inst.get("segment") == "CRYPTO" and not getattr(settings, "CRYPTO_ENABLED", False):
@@ -415,6 +490,8 @@ class TradingEngine:
                 )
                 continue
 
+            scanned_count += 1
+
             if settings.MACROS_ENV == "dev":
                 candle_series = self.generate_candles_if_needed(sym, base_p)
                 prop_source = "coindcx_dev_sim" if is_crypto else "synthetic"
@@ -427,7 +504,9 @@ class TradingEngine:
                 try:
                     resampled = self.coindcx_client.fetch_candles(pair=pair, symbol=sym, limit=100)
                 except CoinDCXFeedError as cdf_err:
-                    # Log once per symbol per day; skip symbol without freezing the cycle.
+                    feed_failures += 1
+                    if first_failed_sym is None:
+                        first_failed_sym = sym
                     _today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     _feed_err_key = f"macros:logged:feed_err:{sym}:{_today}"
                     try:
@@ -440,6 +519,9 @@ class TradingEngine:
                     continue
                 prop_source = "coindcx"
                 if not resampled or len(resampled) < 51:
+                    feed_failures += 1
+                    if first_failed_sym is None:
+                        first_failed_sym = sym
                     logger.warning(
                         "CoinDCX candle feed insufficient for %s (%d bars) — skipping symbol",
                         sym, len(resampled) if resampled else 0,
@@ -515,46 +597,25 @@ class TradingEngine:
                     )
 
                 if not raw_candles:
-                    logger.error("Market data feed failed / empty for %s in %s mode", sym, settings.MACROS_ENV)
-                    # 1. Set freeze flag in Redis
-                    try:
-                        self.r.set(
-                            "macros:freeze:data_feed",
-                            f"Market data feed offline / empty for {sym}",
-                            ex=300,
-                        )
-                    except Exception as r_err:
-                        logger.debug("Failed setting Redis freeze flag: %s", r_err)
-
-                    # 2. Alert Discord
-                    try:
-                        self.alerter.send_alert(
-                            title="🚨 Market Data Feed Failure — Trading Frozen",
-                            description=(
-                                f"Autonomous decision cycle skipped: market data feed returned empty for **{sym}** in **{settings.MACROS_ENV}** mode.\n"
-                                f"Trading entries are frozen."
-                            ),
-                            color=0xE74C3C,
-                        )
-                    except Exception as a_err:
-                        logger.debug("Failed dispatching data feed alert: %s", a_err)
-
-                    # 3. Skip the cycle immediately
-                    return {
-                        "cycle_id": cycle_id,
-                        "status": "SKIPPED",
-                        "reason": f"Market data feed offline / empty for {sym}",
-                        "raw_proposals_count": 0,
-                        "executed_trades_count": 0,
-                    }
+                    feed_failures += 1
+                    if first_failed_sym is None:
+                        first_failed_sym = sym
+                    logger.warning("Market data feed failed / empty for %s in %s mode — skipping symbol", sym, settings.MACROS_ENV)
+                    continue
 
                 # Resample 1m → target timeframe (completed bars only)
                 resampled = resample_1m_to_timeframe(raw_candles, timeframe=tf, exclude_in_progress=True)
                 if not resampled:
+                    feed_failures += 1
+                    if first_failed_sym is None:
+                        first_failed_sym = sym
                     continue
 
                 # Guard: skip symbol if still insufficient bars after merge (don't crash cycle)
                 if len(resampled) < 51:
+                    feed_failures += 1
+                    if first_failed_sym is None:
+                        first_failed_sym = sym
                     logger.warning(
                         "run_cycle: insufficient bars for %s after merge (%d < 51) — skipping symbol",
                         sym,
@@ -603,20 +664,44 @@ class TradingEngine:
             snapshot = compute_snapshot(sym, highs, lows, closes, volumes)
             regime = self.regime_classifier.classify([snapshot])
 
-            # C3: Fee-viability pre-screen gate
+            # C3: Fee-viability pre-screen gate (Remodeled risk-capped model)
             from core.analysis.screener import check_fee_viability
             product_type = "crypto" if is_crypto else "equity_intraday"
-            is_viable, req_sl_pct, max_allowed_sl_pct = check_fee_viability(
+            viab_res = check_fee_viability(
                 price=snapshot.last_close,
                 atr=snapshot.atr_14,
+                equity=current_equity,
                 max_cost_r=getattr(settings, "MAX_COST_R", 0.25),
-                fee_viability_k=getattr(settings, "FEE_VIABILITY_K", 0.75),
+                fee_viability_k=getattr(settings, "FEE_VIABILITY_K", 1.0),
                 product=product_type,
             )
-            if not is_viable:
-                logger.info(
-                    "Fee-viability gate rejected %s: required SL %.3f%% > max allowed %.3f%% (FEE_VIABILITY_K=%.2f)",
-                    sym, req_sl_pct * 100, max_allowed_sl_pct * 100, getattr(settings, "FEE_VIABILITY_K", 0.75),
+            if not viab_res.viable:
+                _today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                _rej_key = f"macros:logged:rejection:{sym}:{_today_str}"
+                try:
+                    if self.r.set(_rej_key, "1", ex=86400, nx=True):
+                        logger.info(
+                            "Fee-viability gate rejected %s: req SL %.3f%% > max %.3f%%, fee_R=%.3f, branch=%s",
+                            sym, viab_res.required_sl_pct * 100, viab_res.max_allowed_sl_pct * 100,
+                            viab_res.size_result.fee_R, viab_res.size_result.branch,
+                        )
+                except Exception:
+                    logger.info("Fee-viability gate rejected %s: fee_R=%.3f", sym, viab_res.size_result.fee_R)
+
+                # Persist gate rejection to viability_observations table (NOT predictions)
+                self._record_viability_observation(
+                    obs_date=datetime.now(timezone.utc).date(),
+                    symbol=sym,
+                    exchange=inst.get("exchange", "NSE"),
+                    timeframe=tf,
+                    atr_pct=round(snapshot.atr_14 / snapshot.last_close, 6),
+                    branch=viab_res.size_result.branch,
+                    stop_pct=round(viab_res.size_result.stop_pct, 6),
+                    qty=viab_res.size_result.qty,
+                    notional=viab_res.size_result.notional,
+                    fees=viab_res.size_result.fees,
+                    fee_R=viab_res.size_result.fee_R,
+                    reject_reason="fee_viability_gate",
                 )
                 continue
 
@@ -646,6 +731,83 @@ class TradingEngine:
                                     strat.name, prop.side, sym, prop.entry_price, prop.confidence, prop.source)
                 except Exception as strat_err:
                     logger.debug("Strategy %s error on %s: %s", strat.name, sym, strat_err)
+
+        # Feed health evaluation across scanned universe (Step 5/6)
+        fail_ratio = (feed_failures / scanned_count) if scanned_count > 0 else 0.0
+        if scanned_count > 0 and fail_ratio >= getattr(settings, "DATA_FEED_FAIL_RATIO", 0.50):
+            first_fail = first_failed_sym or "UNIVERSE"
+            freeze_reason = f"Market data feed offline / empty for {first_fail}"
+            logger.error(
+                "🚨 Feed failure ratio %.1f%% >= %.1f%% — setting freeze: %s",
+                fail_ratio * 100, getattr(settings, "DATA_FEED_FAIL_RATIO", 0.50) * 100, freeze_reason,
+            )
+            try:
+                self.r.set("macros:freeze:data_feed", freeze_reason, ex=1800)
+                self.r.set("macros:data_feed:healthy_streak", "0")
+            except Exception as r_err:
+                logger.debug("Failed setting Redis freeze flag: %s", r_err)
+            try:
+                self.alerter.send_alert(
+                    title="🚨 Market Data Feed Failure — Trading Frozen",
+                    description=(
+                        f"Autonomous decision cycle skipped: market data feed returned empty for **{first_fail}** in **{settings.MACROS_ENV}** mode.\n"
+                        f"Trading entries are frozen."
+                    ),
+                    color=0xE74C3C,
+                )
+            except Exception as a_err:
+                logger.debug("Failed dispatching data feed alert: %s", a_err)
+
+            return {
+                "cycle_id": cycle_id,
+                "status": "SKIPPED",
+                "reason": freeze_reason,
+                "raw_proposals_count": 0,
+                "executed_trades_count": 0,
+            }
+        elif feed_failures == 0 and scanned_count > 0:
+            try:
+                streak = int(self.r.incr("macros:data_feed:healthy_streak"))
+                if streak >= getattr(settings, "DATA_FEED_HEALTHY_CYCLES_TO_CLEAR", 2):
+                    if self.r.exists("macros:freeze:data_feed"):
+                        self.r.delete("macros:freeze:data_feed")
+                        self.r.set("macros:data_feed:healthy_streak", "0")
+                        logger.info("✅ Market data feed auto-cleared after %d consecutive healthy cycles", streak)
+                        try:
+                            self.alerter.send_alert(
+                                title="✅ Market Data Feed Recovered",
+                                description=f"Market data feed resumed normal operations after {streak} healthy cycles. Freeze cleared.",
+                                color=0x2ECC71,
+                            )
+                        except Exception:
+                            pass
+            except Exception as r_err:
+                logger.debug("Failed updating healthy streak: %s", r_err)
+        else:
+            try:
+                self.r.set("macros:data_feed:healthy_streak", "0")
+            except Exception:
+                pass
+
+        # Check if entries are frozen (macros:freeze:data_feed or permanent kill switches)
+        feed_freeze = self.r.get("macros:freeze:data_feed")
+        kill_switch = self.r.get(settings.LOSS_LIMIT_FREEZE_KEY)
+        global_freeze = self.r.get("macros:freeze:global")
+        if feed_freeze or kill_switch or global_freeze:
+            freeze_cause = feed_freeze or kill_switch or global_freeze
+            if isinstance(freeze_cause, bytes):
+                freeze_cause = freeze_cause.decode("utf-8")
+            logger.info("⏸ Trading entries frozen (%s); skipping order routing while maintaining feed health.", freeze_cause)
+            return {
+                "cycle_id": cycle_id,
+                "status": "FROZEN",
+                "reason": str(freeze_cause),
+                "proposals_generated": len(raw_proposals),
+                "proposals_enriched": 0,
+                "proposals_selected": 0,
+                "orders_approved": 0,
+                "duration_sec": round(time.time() - cycle_start, 3),
+            }
 
         logger.info("Raw proposals generated: %d candidates.", len(raw_proposals))
 

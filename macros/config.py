@@ -253,9 +253,17 @@ class Settings(BaseSettings):
         default="15:20", description="Intraday positions squared off at this time IST (stated)."
     )
 
-    # Screener
+    # Screener & Universe
     SCAN_TOP_N: int = Field(
         default=10, description="Top N symbols to scan per sector (proposed; owner said 5 or 10)."
+    )
+    UNIVERSE_SOURCE: str = Field(
+        default="default",
+        description="Universe source: 'default' (curated) or 'dynamic' (filtered NSE universe).",
+    )
+    MIN_AVG_TRADED_VALUE_INR: float = Field(
+        default=5_000_000.0,
+        description="Minimum average traded value in INR for dynamic liquidity screening.",
     )
 
     # Proposal / selection counts
@@ -537,6 +545,8 @@ SAFE_STARTUP_CONFIG_ALLOWLIST: tuple[str, ...] = (
     "ENTRY_CUTOFF_IST",
     "INTRADAY_SQUAREOFF_IST",
     "SCAN_TOP_N",
+    "UNIVERSE_SOURCE",
+    "MIN_AVG_TRADED_VALUE_INR",
     "PROPOSALS_PER_CYCLE",
     "SELECTED_PER_CYCLE",
     "MAX_ORDERS_PER_SEC",

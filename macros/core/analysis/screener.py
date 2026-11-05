@@ -226,45 +226,74 @@ class SymbolScreener:
         }
 
 
+class FeeViabilityResult(tuple):
+    """3-tuple subclass (viable, required_sl_pct, max_allowed_sl_pct) with attached size_result."""
+    viable: bool
+    required_sl_pct: float
+    max_allowed_sl_pct: float
+    size_result: Any
+
+    def __new__(cls, viable: bool, required_sl_pct: float, max_allowed_sl_pct: float, size_result: Any):
+        inst = super().__new__(cls, (viable, required_sl_pct, max_allowed_sl_pct))
+        inst.viable = viable
+        inst.required_sl_pct = required_sl_pct
+        inst.max_allowed_sl_pct = max_allowed_sl_pct
+        inst.size_result = size_result
+        return inst
+
+
 def check_fee_viability(
     price: float,
     atr: float,
+    equity: float = 10000.0,
     max_cost_r: float = 0.25,
-    fee_viability_k: float = 0.75,
+    fee_viability_k: float = 1.0,  # Unused in formula; kept for config/signature compatibility
     product: str = "equity_intraday",
-) -> tuple[bool, float, float]:
+    max_risk_pct: float = 2.0,
+    max_leverage: float = 5.0,
+    lot_size: int = 1,
+    atr_sl_mult: float = 1.5,
+    slippage_pct: float = 0.0,
+) -> FeeViabilityResult:
     """
-    Phase C3: Fee-viability pre-screen.
+    Phase C3 (Remodeled): Fee-viability pre-screen gate.
 
-    Enforces that round-trip transaction costs do not consume more than
-    max_cost_r of 1R risk at the natural ATR stop distance.
-
-    Formula:
-        fees_per_share = round_trip_fees(price, price, product)
-        required_sl_pct = fees_per_share / (max_cost_r * price)
-        max_allowed_sl_pct = fee_viability_k * (atr / price)
-        viable = required_sl_pct <= max_allowed_sl_pct
+    Evaluated at the RISK-CAPPED notional using the shared size_position() function:
+      stop% -> qty = floor(max_risk_inr / (stop% * price)) limited by leverage
+      -> fees from exec/fees.py at that qty notional -> fee_R = fees / actual_risk_inr
+      -> viable iff fee_R <= max_cost_r AND qty >= 1.
 
     Returns:
-        (is_viable, required_sl_pct, max_allowed_sl_pct)
+      FeeViabilityResult(viable, required_sl_pct, max_allowed_sl_pct, size_result)
+      Unpacks as 3-tuple (viable, required_sl_pct, max_allowed_sl_pct) for backwards compatibility.
     """
-    if price <= 0.0 or atr <= 0.0:
-        return False, 0.0, 0.0
-
-    from exec.fees import CryptoFeesUnsetError, calculate_round_trip_fees, is_crypto_fee_configured
+    from core.strategies.sizing import size_position, SizeResult
+    from exec.fees import is_crypto_fee_configured
 
     if product in ("crypto", "equity_crypto") and not is_crypto_fee_configured():
-        return False, 1.0, 0.0
+        dummy_res = SizeResult(
+            stop_pct=0.004, qty=0, notional=0.0, actual_risk_inr=0.0,
+            fees=0.0, fee_R=float("inf"), branch="low_vol"
+        )
+        return FeeViabilityResult(False, 1.0, 0.0, dummy_res)
 
-    try:
-        fee_res = calculate_round_trip_fees(price, price, product=product)
-    except CryptoFeesUnsetError:
-        return False, 1.0, 0.0
-    fees_per_share = fee_res.total_fee
+    size_res = size_position(
+        price=price,
+        atr=atr,
+        equity=equity,
+        product=product,
+        max_risk_pct=max_risk_pct,
+        max_leverage=max_leverage,
+        lot_size=lot_size,
+        atr_sl_mult=atr_sl_mult,
+        slippage_pct=slippage_pct,
+    )
 
-    required_sl_pct = fees_per_share / (max_cost_r * price)
-    atr_pct = atr / price
-    max_allowed_sl_pct = fee_viability_k * atr_pct
+    is_viable = (size_res.qty >= 1) and (size_res.fee_R <= max_cost_r)
 
-    is_viable = required_sl_pct <= max_allowed_sl_pct
-    return is_viable, required_sl_pct, max_allowed_sl_pct
+    # Fee % at intended notional
+    fee_pct = (size_res.fees / size_res.notional) if size_res.notional > 0 else 1.0
+    required_sl_pct = fee_pct / max_cost_r
+    max_allowed_sl_pct = size_res.stop_pct
+
+    return FeeViabilityResult(is_viable, required_sl_pct, max_allowed_sl_pct, size_res)

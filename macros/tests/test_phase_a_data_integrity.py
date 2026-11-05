@@ -86,7 +86,7 @@ def test_failed_fetch_triggers_freeze_and_alert() -> None:
         fake_redis.set.assert_any_call(
             "macros:freeze:data_feed",
             "Market data feed offline / empty for RELIANCE",
-            ex=300,
+            ex=1800,
         )
 
         # Assert Discord alert was dispatched
