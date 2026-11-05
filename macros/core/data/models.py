@@ -394,7 +394,9 @@ class LearnerRun(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     run_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    run_date: Mapped[date] = mapped_column(Date, unique=True, nullable=False, index=True)
+    run_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    is_superseded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     triggered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, index=True
     )
@@ -409,10 +411,15 @@ class LearnerRun(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    __table_args__ = (
+        UniqueConstraint("run_date", "attempt", name="uq_learner_runs_run_date_attempt"),
+        Index("ix_learner_runs_run_date_attempt", "run_date", "attempt"),
+    )
+
     def __repr__(self) -> str:
         return (
-            f"<LearnerRun run_id={self.run_id!r} status={self.status!r} "
-            f"rb={self.rollback_triggered}>"
+            f"<LearnerRun run_id={self.run_id!r} date={self.run_date} "
+            f"att={self.attempt} status={self.status!r}>"
         )
 
 
@@ -485,5 +492,25 @@ class ViabilityObservation(Base):
     __table_args__ = (
         UniqueConstraint("date", "symbol", "timeframe", name="uq_viability_obs_day_sym_tf"),
     )
+
+
+class SessionFinalized(Base):
+    """Marker indicating market session completed and raw 1m bars finalized."""
+
+    __tablename__ = "session_finalized"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date, unique=True, nullable=False, index=True)
+    finalized_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    symbols_ok: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    symbols_failed: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    total_bars_persisted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    def __repr__(self) -> str:
+        return f"<SessionFinalized date={self.session_date} ok={len(self.symbols_ok)} failed={len(self.symbols_failed)}>"
+
 
 

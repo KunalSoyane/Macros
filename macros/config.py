@@ -687,6 +687,10 @@ PARAM_CONSTRAINTS_PROPOSED: dict[str, str] = {
 
 # ── Scheduler & Learner Tunables (Read-Only Defaults) ─────────────────────────
 LEARNER_RUN_TIME_IST: str = "15:45"
+SESSION_FINALIZER_TIME_IST: str = "15:32"
+MIN_SWEEP_BARS_PER_SYMBOL: int = 50
+UPSTOX_HIST_MAX_DAYS_PER_REQ: int = 30
+DEFAULT_HISTORICAL_BACKFILL_SESSIONS: int = 20
 ROLLBACK_MIN_DAYS: int = 5
 GRID_MIN_IMPROVEMENT_R: float = 0.15
 GRID_MIN_DAYS: int = 10

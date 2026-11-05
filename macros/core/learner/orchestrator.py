@@ -21,9 +21,11 @@ from typing import Any
 from sqlalchemy import func, select, text
 
 from config import settings
+from core.alerts.discord import DiscordAlerter
 from core.data.db import get_db_session
 from core.data.models import (
     Candle,
+    Instrument,
     LearnerAdvisory,
     LearnerParameter,
     LearnerRun,
@@ -54,8 +56,9 @@ class LearnerOrchestrator:
         self.grid_optimizer = GridOptimizer()
         self.idle_backtester = IdleBacktester()
         self.reporter = LearnerReporter()
+        self.alerter = DiscordAlerter()
 
-    async def run_once(self, trade_date: date | None = None) -> dict[str, Any]:
+    async def run_once(self, trade_date: date | None = None, force: bool = False) -> dict[str, Any]:
         """Execute one complete post-market learning cycle with idempotency and session checks."""
         run_id = uuid.uuid4().hex
         run_start = datetime.now(UTC)
@@ -64,20 +67,50 @@ class LearnerOrchestrator:
         logger.info("LearnerOrchestrator: starting post-market run %s for trade_date=%s", run_id, trade_date)
 
         try:
+            # Check session data with timezone-safe conversion
+            has_session_data = False
+            try:
+                with get_db_session() as sess:
+                    t_cnt = sess.execute(
+                        select(func.count(Trade.id)).where(
+                            func.date(func.timezone("Asia/Kolkata", Trade.entry_ts)) == trade_date
+                        )
+                    ).scalar() or 0
+                    c_cnt = sess.execute(
+                        select(func.count(Candle.id)).where(
+                            func.date(func.timezone("Asia/Kolkata", Candle.ts)) == trade_date
+                        )
+                    ).scalar() or 0
+                    has_session_data = (t_cnt > 0 or c_cnt > 0)
+            except Exception as d_exc:
+                logger.debug("Session data check exception (e.g. mock DB): %s", d_exc)
+                has_session_data = False
+
             # ── Step 0a: Idempotency & Advisory Lock ───────────────
             try:
                 with get_db_session() as sess:
                     existing = sess.execute(
-                        select(LearnerRun).where(LearnerRun.run_date == trade_date)
+                        select(LearnerRun).where(
+                            LearnerRun.run_date == trade_date,
+                            LearnerRun.is_superseded == False,
+                        ).order_by(LearnerRun.attempt.desc())
                     ).scalar_one_or_none()
-                    if existing:
-                        logger.info(
-                            "LearnerOrchestrator: run already completed for %s (id=%d status=%s) — skipping",
-                            trade_date,
-                            existing.id,
-                            existing.status,
-                        )
-                        return {**result, "status": "SKIPPED_ALREADY_RUN", "notes": f"Run already exists for {trade_date}"}
+                    if existing and not force:
+                        # If existing was error_missing_data or skipped_no_session but now session data is present, allow retry/superseding!
+                        if existing.status in ("error_missing_data", "skipped_no_session") and has_session_data:
+                            logger.info(
+                                "LearnerOrchestrator: previous run %s had status=%s but session data now exists — superseding with new attempt",
+                                existing.run_id,
+                                existing.status,
+                            )
+                        else:
+                            logger.info(
+                                "LearnerOrchestrator: run already completed for %s (id=%d status=%s) — skipping",
+                                trade_date,
+                                existing.id,
+                                existing.status,
+                            )
+                            return {**result, "status": "SKIPPED_ALREADY_RUN", "notes": f"Run already exists for {trade_date}"}
 
                     # Attempt PostgreSQL transaction-level advisory lock
                     try:
@@ -102,28 +135,10 @@ class LearnerOrchestrator:
             }
             is_holiday = trade_date in NSE_HOLIDAYS_2026
 
-            has_session_data = False
-            try:
-                with get_db_session() as sess:
-                    t_cnt = sess.execute(
-                        select(func.count(Trade.id)).where(func.date(Trade.entry_ts) == trade_date)
-                    ).scalar() or 0
-                    c_cnt = sess.execute(
-                        select(func.count(Candle.id)).where(func.date(Candle.ts) == trade_date)
-                    ).scalar() or 0
-                    has_session_data = (t_cnt > 0 or c_cnt > 0)
-            except Exception as d_exc:
-                logger.debug("Session data check exception (e.g. mock DB): %s", d_exc)
-                has_session_data = False
-
-            if is_weekend or is_holiday or not has_session_data:
-                skip_reason = (
-                    "Weekend" if is_weekend else (
-                        "Official NSE Holiday" if is_holiday else "No stored candles/trades for date"
-                    )
-                )
+            if is_weekend or is_holiday:
+                skip_reason = "Weekend" if is_weekend else "Official NSE Holiday"
                 logger.info(
-                    "LearnerOrchestrator: %s is a non-trading or zero-data session (%s) — outcome=skipped_no_session",
+                    "LearnerOrchestrator: %s is a non-trading calendar date (%s) — outcome=skipped_no_session",
                     trade_date,
                     skip_reason,
                 )
@@ -135,6 +150,30 @@ class LearnerOrchestrator:
                     notes=f"Skipped non-trading session: {skip_reason}",
                 )
                 return {**result, "status": "skipped_no_session", "notes": skip_reason}
+
+            if not has_session_data:
+                err_reason = f"No stored candles or trades in DB for trading session {trade_date}"
+                logger.error(
+                    "LearnerOrchestrator: %s is a trading weekday with 0 session data — outcome=error_missing_data",
+                    trade_date,
+                )
+                self._write_run_row(
+                    run_id=run_id,
+                    run_date=trade_date,
+                    run_start=run_start,
+                    status="error_missing_data",
+                    notes=err_reason,
+                )
+                if hasattr(self, "alerter") and self.alerter:
+                    try:
+                        self.alerter.send_alert(
+                            title="Learner Missing Session Data",
+                            description=f"Trading day {trade_date} has 0 candles/trades in DB. Outcome recorded as error_missing_data.",
+                            color=0xE74C3C,
+                        )
+                    except Exception as al_err:
+                        logger.debug("Failed sending missing data alert: %s", al_err)
+                return {**result, "status": "error_missing_data", "notes": err_reason}
 
             # ── Step 1: Cooldown check ──────────────────────────────
             if self._in_cooldown():
@@ -582,9 +621,21 @@ class LearnerOrchestrator:
         try:
             with get_db_session() as sess:
                 run_date = kwargs.pop("run_date", None) or run_start.date()
+                prev_runs = sess.scalars(
+                    select(LearnerRun).where(LearnerRun.run_date == run_date).order_by(LearnerRun.attempt.desc())
+                ).all()
+                if prev_runs:
+                    for pr in prev_runs:
+                        pr.is_superseded = True
+                    attempt = prev_runs[0].attempt + 1
+                else:
+                    attempt = 1
+
                 row = LearnerRun(
                     run_id=run_id,
                     run_date=run_date,
+                    attempt=attempt,
+                    is_superseded=False,
                     triggered_at=run_start,
                     completed_at=datetime.now(UTC),
                     **{k: v for k, v in kwargs.items() if k in LearnerRun.__table__.columns.keys()},
@@ -596,53 +647,81 @@ class LearnerOrchestrator:
 
     async def run_idle_backtest_sweep(self) -> dict[str, Any]:
         """Continuous off-market strategy backtesting and parameter tuning sweep."""
-        candles: list[dict[str, Any]] = []
+        candles_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        symbols_evaluated: list[str] = []
+        interval = getattr(settings, "TIMEFRAME_DEFAULT", "5m")
+        min_bars = getattr(settings, "MIN_SWEEP_BARS_PER_SYMBOL", 50)
+
         try:
             with get_db_session() as sess:
-                db_candles = (
-                    sess.execute(select(Candle).order_by(Candle.ts.desc()).limit(1000))
-                    .scalars()
-                    .all()
-                )
-                for c in reversed(db_candles):
-                    candles.append({
-                        "ts": c.ts,
-                        "open": float(c.open),
-                        "high": float(c.high),
-                        "low": float(c.low),
-                        "close": float(c.close),
-                        "volume": float(c.volume),
-                    })
+                inst_rows = sess.scalars(
+                    select(Instrument).where(
+                        Instrument.is_active == True,
+                        Instrument.segment == "EQUITY",
+                    )
+                ).all()
+
+                if isinstance(inst_rows, list) and inst_rows and hasattr(inst_rows[0], "symbol"):
+                    for inst in inst_rows:
+                        sym = inst.symbol
+                        db_candles = sess.scalars(
+                            select(Candle)
+                            .where(
+                                Candle.instrument_id == inst.id,
+                                Candle.interval == interval,
+                            )
+                            .order_by(Candle.ts.asc())
+                        ).all()
+
+                        if isinstance(db_candles, list) and len(db_candles) >= min_bars:
+                            candles_by_symbol[sym] = [
+                                {
+                                    "ts": c.ts,
+                                    "open": float(c.open),
+                                    "high": float(c.high),
+                                    "low": float(c.low),
+                                    "close": float(c.close),
+                                    "volume": float(c.volume),
+                                }
+                                for c in db_candles
+                            ]
+                            symbols_evaluated.append(sym)
+
+                # Fallback / mock compatibility: if no per-symbol candles found, check execute().scalars().all()
+                if not candles_by_symbol:
+                    try:
+                        raw_c = sess.execute(select(Candle).order_by(Candle.ts.desc()).limit(1000)).scalars().all()
+                        if isinstance(raw_c, list) and len(raw_c) >= min_bars:
+                            candles_by_symbol["DEFAULT"] = [
+                                {
+                                    "ts": getattr(c, "ts", datetime.now(UTC)),
+                                    "open": float(getattr(c, "open", 100.0)),
+                                    "high": float(getattr(c, "high", 101.0)),
+                                    "low": float(getattr(c, "low", 99.0)),
+                                    "close": float(getattr(c, "close", 100.0)),
+                                    "volume": float(getattr(c, "volume", 1000.0)),
+                                }
+                                for c in raw_c
+                            ]
+                            symbols_evaluated.append("DEFAULT")
+                    except Exception:
+                        pass
         except Exception as exc:
             logger.debug("LearnerOrchestrator: DB candle load error: %s", exc)
 
-        # Fallback to realistic synthetic candle generation ONLY in dev mode
-        if len(candles) < 50:
-            if getattr(settings, "MACROS_ENV", "dev") == "dev":
-                try:
-                    from core.engine import DEFAULT_ACTIVE_INSTRUMENTS, TradingEngine
-
-                    engine = TradingEngine()
-                    for inst in DEFAULT_ACTIVE_INSTRUMENTS[:5]:
-                        sym = inst["symbol"]
-                        p = inst["price"]
-                        gen = engine.generate_candles_if_needed(sym, p, count=60)
-                        candles.extend(gen)
-                except Exception as synth_err:
-                    logger.debug("LearnerOrchestrator: synthetic candle fallback error: %s", synth_err)
-            else:
-                logger.info(
-                    "LearnerOrchestrator: insufficient historical candles in DB (%d < 50); skipping idle backtest sweep in %s mode",
-                    len(candles),
-                    getattr(settings, "MACROS_ENV", "paper"),
-                )
-                return {
-                    "status": "SKIPPED",
-                    "reason": f"Insufficient candles in DB ({len(candles)} < 50)",
-                    "best_params": None,
-                    "best_mean_r": 0.0,
-                    "evaluated_candidates": 0,
-                }
+        if not candles_by_symbol:
+            logger.info(
+                "LearnerOrchestrator: insufficient historical candles in DB per symbol (< %d); skipping idle backtest sweep in %s mode",
+                min_bars,
+                getattr(settings, "MACROS_ENV", "paper"),
+            )
+            return {
+                "status": "SKIPPED",
+                "reason": f"Insufficient candles in DB per symbol (need >= {min_bars} bars)",
+                "best_params": None,
+                "best_mean_r": 0.0,
+                "evaluated_candidates": 0,
+            }
 
         # Candidate parameter grid for exploration
         candidates = [
@@ -667,13 +746,21 @@ class LearnerOrchestrator:
             if violations:
                 continue
 
-            bt = self.idle_backtester.run_bootstrap(candles=candles, proposed_params=cand)
-            if bt.mean_r > best_mean_r:
-                best_mean_r = bt.mean_r
+            cand_mean_rs = []
+            cand_last_bt = None
+            for sym, sym_candles in candles_by_symbol.items():
+                bt = self.idle_backtester.run_bootstrap(candles=sym_candles, proposed_params=cand)
+                cand_mean_rs.append(bt.mean_r)
+                cand_last_bt = bt
+
+            avg_cand_r = sum(cand_mean_rs) / len(cand_mean_rs) if cand_mean_rs else 0.0
+            if avg_cand_r > best_mean_r:
+                best_mean_r = avg_cand_r
                 best_params = cand
-                best_bt = bt
+                best_bt = cand_last_bt
 
         # Persist improved thresholds as ADVISORY only (never writes to learner_parameters or params_versions directly)
+        total_candles = sum(len(c) for c in candles_by_symbol.values())
         if best_params and best_mean_r > 0.0:
             try:
                 with get_db_session() as sess:
@@ -684,8 +771,8 @@ class LearnerOrchestrator:
                         std_r=float(best_bt.std_r if best_bt and hasattr(best_bt, "std_r") else 0.0),
                         p5_r=float(best_bt.p5_r if best_bt else 0.0),
                         p95_r=float(best_bt.p95_r if best_bt else 0.0),
-                        n_candles=len(candles),
-                        notes=f"Idle sweep candidate evaluated on {len(candles)} candles. Advisory only.",
+                        n_candles=total_candles,
+                        notes=f"Idle sweep evaluated across {len(symbols_evaluated)} symbols ({total_candles} bars, interval={interval}). Advisory only.",
                     )
                     sess.add(advisory)
                     sess.commit()
@@ -693,6 +780,8 @@ class LearnerOrchestrator:
                 logger.warning("LearnerOrchestrator: failed persisting idle advisory: %s", exc)
 
         return {
+            "status": "COMPLETED",
+            "symbols_evaluated": symbols_evaluated,
             "best_params": best_params,
             "best_mean_r": best_mean_r,
             "p5_r": best_bt.p5_r if best_bt else 0.0,

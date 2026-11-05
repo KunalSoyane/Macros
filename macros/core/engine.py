@@ -22,13 +22,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert
 
 from config import settings
 from core.analysis.indicators import compute_snapshot
 from core.analysis.regime import RegimeClassifier
 from core.data.db import get_db_session
-from core.data.models import EquitySnapshot, Instrument, Position, ViabilityObservation
+from core.data.models import Candle, EquitySnapshot, Instrument, Position, ViabilityObservation
 from core.data.router import resolve_data_client
 from core.research.calendar import MacroCalendar
 from core.research.devils_advocate import DevilsAdvocateAgent
@@ -200,6 +201,138 @@ class TradingEngine:
         self.alerter = DiscordAlerter()
         # Step 0c: purge any contaminated crypto candle keys from Redis (once per process start).
         self._purge_contaminated_crypto_candles()
+        # Cache for lazy instrument creation and 1m candle high-water mark
+        self._instrument_cache: dict[str, int] = {}
+        self._instrument_cache_date: date | None = None
+        self._candle_hwm: dict[str, datetime] = {}
+        self._init_instrument_cache()
+        self._init_candle_hwm()
+
+    def _init_instrument_cache(self) -> None:
+        """Seed / load active instruments into in-memory cache."""
+        try:
+            today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+            with get_db_session() as session:
+                rows = session.scalars(select(Instrument)).all()
+                self._instrument_cache = {inst.symbol: inst.id for inst in rows}
+                self._instrument_cache_date = today_ist
+        except Exception as exc:
+            logger.debug("Could not initialize instrument cache: %s", exc)
+
+    def _get_instrument_id(self, symbol: str, exchange: str = "NSE", segment: str = "EQUITY") -> int | None:
+        """Get instrument id from cache or lazily create/fetch from DB; refreshed daily."""
+        today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        if self._instrument_cache_date != today_ist:
+            self._init_instrument_cache()
+
+        if symbol in self._instrument_cache:
+            return self._instrument_cache[symbol]
+
+        try:
+            with get_db_session() as session:
+                inst = session.scalars(
+                    select(Instrument).where(Instrument.symbol == symbol)
+                ).first()
+                if not inst:
+                    inst = Instrument(
+                        symbol=symbol,
+                        exchange=exchange,
+                        segment=segment,
+                        lot_size=1,
+                        tick_size=0.05,
+                        is_active=True,
+                    )
+                    session.add(inst)
+                    session.flush()
+                self._instrument_cache[symbol] = inst.id
+                return inst.id
+        except Exception as exc:
+            logger.warning("Could not resolve or create instrument for %s: %s", symbol, exc)
+            return None
+
+    def _init_candle_hwm(self) -> None:
+        """Initialize in-memory high-water mark for 1-minute candle persistence."""
+        try:
+            with get_db_session() as session:
+                rows = session.execute(
+                    select(Instrument.symbol, func.max(Candle.ts))
+                    .join(Candle, Instrument.id == Candle.instrument_id)
+                    .where(Candle.interval == "1m")
+                    .group_by(Instrument.symbol)
+                ).all()
+                for sym, max_ts in rows:
+                    if max_ts:
+                        self._candle_hwm[sym] = max_ts
+        except Exception as exc:
+            logger.debug("Could not initialize candle high-water mark: %s", exc)
+
+    def _persist_completed_1m_candles(self, sym: str, raw_1m_candles: list[Any]) -> int:
+        """
+        Persist raw 1-minute completed bars to Postgres (new rows only above high-water mark).
+        interval='1m', source='upstox_live'. Never synthetic.
+        Failures are non-fatal to cycle: logged, Discord alerted at most once per day, retried next cycle.
+        """
+        if not raw_1m_candles:
+            return 0
+
+        # Completed bars only: exclude in-progress current minute bar
+        now_utc = datetime.now(timezone.utc)
+        current_minute_start = now_utc.replace(second=0, microsecond=0)
+        completed = [c for c in raw_1m_candles if getattr(c, "ts", None) and c.ts < current_minute_start]
+        if not completed:
+            return 0
+
+        hwm = self._candle_hwm.get(sym)
+        new_bars = [c for c in completed if hwm is None or c.ts > hwm]
+        if not new_bars:
+            return 0
+
+        inst_id = self._get_instrument_id(sym)
+        if not inst_id:
+            return 0
+
+        values = [
+            {
+                "instrument_id": inst_id,
+                "ts": c.ts,
+                "open": float(c.open),
+                "high": float(c.high),
+                "low": float(c.low),
+                "close": float(c.close),
+                "volume": float(c.volume),
+                "interval": "1m",
+                "source": "upstox_live",
+            }
+            for c in new_bars
+        ]
+
+        try:
+            with get_db_session() as session:
+                stmt = insert(Candle).values(values)
+                stmt = stmt.on_conflict_do_nothing(
+                    constraint="uq_candle_instrument_ts_interval"
+                )
+                session.execute(stmt)
+
+            self._candle_hwm[sym] = max(c.ts for c in new_bars)
+            return len(new_bars)
+        except Exception as exc:
+            logger.error("DB candle persistence failed for %s: %s", sym, exc)
+            # Discord alert once per calendar day
+            today_str = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+            flag_key = f"macros:alert:db_candle_failure:{today_str}"
+            try:
+                if not self.r.get(flag_key):
+                    self.r.set(flag_key, "1", ex=86400)
+                    if hasattr(self, "alerter") and self.alerter:
+                        self.alerter.send_alert(
+                            title="Database Candle Persistence Error",
+                            description=f"Non-fatal DB failure persisting 1m candles for {sym}: {exc}",
+                            color=0xE74C3C,
+                        )
+            except Exception as r_err:
+                logger.debug("Could not dispatch Discord alert flag for candle failure: %s", r_err)
+            return 0
 
     def _get_current_equity(self) -> float:
         """Fetch latest equity snapshot from DB or fall back to START_CAPITAL_INR."""
@@ -622,6 +755,9 @@ class TradingEngine:
                         len(resampled),
                     )
                     continue
+
+                # Step 1: Persist raw 1-minute completed bars to Postgres (HWM-filtered, non-fatal)
+                self._persist_completed_1m_candles(sym, raw_candles)
 
                 # Publish real completed candles to Redis candles:{tf}:{sym} and candles:5m:{sym}
                 try:

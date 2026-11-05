@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 
 from config import settings
 from core.data.db import get_db_session
-from core.data.models import Candle
+from core.data.models import Candle, SessionFinalized
 
 if TYPE_CHECKING:
     from core.learner.orchestrator import LearnerOrchestrator
@@ -74,34 +74,37 @@ class PostMarketScheduler:
 
     async def _verify_session_complete(self, trade_date: date, max_wait_sec: float = 600.0) -> bool:
         """
-        Verifies that all 5-minute bars of the session are stored in the DB.
-        Specifically checks if the final 15:25 - 15:30 IST candle exists.
-        Waits with 60s backoff up to max_wait_sec; if absent, logs 'incomplete_session'.
+        Verifies that the market session is finalized by the data service.
+        Checks for a SessionFinalized record in PostgreSQL.
+        Waits with 15s backoff up to max_wait_sec; if absent, logs 'incomplete_session'.
+        The learner never reads Redis or writes market data directly.
         """
         start_wait = datetime.now(IST)
-        target_last_bar_time = datetime.combine(trade_date, time(15, 25, 0), tzinfo=IST)
 
         while (datetime.now(IST) - start_wait).total_seconds() < max_wait_sec:
             try:
                 with get_db_session() as sess:
-                    last_candle = sess.execute(
-                        select(Candle)
-                        .where(func.date(Candle.ts) == trade_date)
-                        .order_by(Candle.ts.desc())
-                        .limit(1)
+                    marker = sess.execute(
+                        select(SessionFinalized).where(SessionFinalized.session_date == trade_date)
                     ).scalar_one_or_none()
 
-                    if last_candle and last_candle.ts >= target_last_bar_time:
+                    if marker:
+                        logger.info(
+                            "PostMarketScheduler: session_finalized marker verified for %s (ok=%d bars=%d)",
+                            trade_date,
+                            len(marker.symbols_ok),
+                            marker.total_bars_persisted,
+                        )
                         return True
             except Exception as exc:
                 logger.debug("Session completion check error (e.g. mock DB): %s", exc)
                 return False
 
-            logger.info("PostMarketScheduler: waiting for session close bar (15:25-15:30 IST) to persist...")
-            await asyncio.sleep(60.0)
+            logger.info("PostMarketScheduler: waiting for session_finalized marker for %s...", trade_date)
+            await asyncio.sleep(15.0)
 
         logger.warning(
-            "PostMarketScheduler: incomplete_session — final bar missing after %.0fs wait for %s",
+            "PostMarketScheduler: incomplete_session — session_finalized marker missing after %.0fs wait for %s",
             max_wait_sec,
             trade_date,
         )
