@@ -47,3 +47,4 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_viability_observations_symbol"), table_name="viability_observations")
     op.drop_index(op.f("ix_viability_observations_date"), table_name="viability_observations")
     op.drop_table("viability_observations")
+

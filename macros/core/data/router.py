@@ -22,3 +22,4 @@ def resolve_data_client(
     if exchange == "COINDCX" or segment == "CRYPTO" or "USDT" in sym:
         return clients_map["coindcx"]
     return clients_map["upstox"]
+

@@ -237,3 +237,4 @@ class TestFreezeSemantics:
         state["macros:data_feed:healthy_streak"] = 0
         assert state["macros:data_feed:healthy_streak"] == 0
         assert "macros:freeze:data_feed" in state  # Freeze persists
+

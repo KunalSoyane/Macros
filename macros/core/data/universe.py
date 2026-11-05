@@ -64,3 +64,4 @@ def rank_stocks_in_play(
 
     ranked = sorted(candidates, key=_score, reverse=True)
     return ranked[:top_n]
+

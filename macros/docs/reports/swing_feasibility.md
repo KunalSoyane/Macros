@@ -78,3 +78,4 @@ $$E \ge \frac{70.80}{0.00277} \approx \mathbf{₹25,560}$$
 
 1. **Keep `MULTIDAY_ENABLED=false`** while trading capital remains at ₹10,000.
 2. If multiday swing delivery is enabled in a future phase, equity must be scaled to at least **₹25,000** (or minimum ₹20,000) to keep transaction friction below the mandatory `MAX_COST_R = 0.25` ceiling.
+
