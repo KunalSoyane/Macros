@@ -193,6 +193,39 @@ class TradingEngine:
         self.coindcx_client = CoinDCXDataClient()
         self.sanity_guard = PriceSanityGuard(redis_client=self.r)
         self.alerter = DiscordAlerter()
+        # Step 0c: purge any contaminated crypto candle keys from Redis (once per process start).
+        self._purge_contaminated_crypto_candles()
+
+    def _purge_contaminated_crypto_candles(self) -> None:
+        """Step 0c: One-time purge of contaminated crypto candle Redis keys at startup.
+
+        Crypto candles written by the old client_coindcx.py (which used np.random.seed(42)
+        and a single non-BTC baseline price of 3400.0) caused identical candles for every
+        non-BTC pair. This method deletes those keys so the first real fetch gets clean data.
+        A startup log line records the purge count so it is auditable in the container logs.
+        """
+        crypto_syms = [
+            inst["symbol"]
+            for inst in DEFAULT_ACTIVE_INSTRUMENTS
+            if inst.get("segment") == "CRYPTO"
+        ]
+        purged = 0
+        try:
+            for sym in crypto_syms:
+                for tf in ("5m", "15m", "1m"):
+                    res = self.r.delete(f"candles:{tf}:{sym}")
+                    if isinstance(res, int):
+                        purged += res
+            if purged > 0:
+                logger.info(
+                    "Step0c: purged %d contaminated crypto candle keys from Redis "
+                    "(cause: np.random.seed(42) + fixed non-BTC baseline in old client_coindcx.py).",
+                    purged,
+                )
+            else:
+                logger.debug("Step0c: no crypto candle keys found to purge (already clean or first run).")
+        except Exception as exc:
+            logger.warning("Step0c: could not purge crypto candle keys: %s", exc)
 
     def seed_instruments(self) -> None:
         """Ensure default trading universe exists in database."""
@@ -372,18 +405,45 @@ class TradingEngine:
             base_p = inst["price"]
             is_crypto = inst.get("segment") == "CRYPTO" or inst.get("exchange") == "COINDCX" or "USDT" in sym
 
+            # USD/INR conversion guard: refuse crypto symbols until a conversion rate is configured.
+            # CRYPTO_ENABLED is forced False in the effective config until this is resolved (Step 0e).
+            if is_crypto and not getattr(settings, "USDINR_RATE", None):
+                logger.warning(
+                    "Crypto symbol %s skipped: no USDINR_RATE configured. "
+                    "Set CRYPTO_ENABLED=false and USDINR_RATE in .env to enable crypto screening.",
+                    sym,
+                )
+                continue
+
             if settings.MACROS_ENV == "dev":
                 candle_series = self.generate_candles_if_needed(sym, base_p)
-                prop_source = "synthetic"
+                prop_source = "coindcx_dev_sim" if is_crypto else "synthetic"
             elif is_crypto:
                 # Crypto market data fetching via CoinDCX
-                prop_source = "coindcx"
+                from core.data.client_coindcx import CoinDCXFeedError
                 tf = "5m"
                 base_coin = sym[:-4] if sym.endswith("USDT") else sym
                 pair = f"B-{base_coin}_USDT"
-                resampled = self.coindcx_client.fetch_candles(pair=pair, symbol=sym, limit=100)
+                try:
+                    resampled = self.coindcx_client.fetch_candles(pair=pair, symbol=sym, limit=100)
+                except CoinDCXFeedError as cdf_err:
+                    # Log once per symbol per day; skip symbol without freezing the cycle.
+                    _today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    _feed_err_key = f"macros:logged:feed_err:{sym}:{_today}"
+                    try:
+                        if self.r.set(_feed_err_key, "1", ex=86400, nx=True):
+                            logger.error(
+                                "coindcx_feed_error sym=%s reason=%s", sym, cdf_err.reason
+                            )
+                    except Exception:
+                        logger.error("coindcx_feed_error sym=%s reason=%s", sym, cdf_err.reason)
+                    continue
+                prop_source = "coindcx"
                 if not resampled or len(resampled) < 51:
-                    logger.warning("CoinDCX candle feed insufficient for %s (%d bars) — skipping symbol", sym, len(resampled) if resampled else 0)
+                    logger.warning(
+                        "CoinDCX candle feed insufficient for %s (%d bars) — skipping symbol",
+                        sym, len(resampled) if resampled else 0,
+                    )
                     continue
 
                 # Publish completed candles to Redis candles:{tf}:{sym} and candles:5m:{sym}

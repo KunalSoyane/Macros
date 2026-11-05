@@ -138,6 +138,16 @@ class Settings(BaseSettings):
     COINDCX_FUNDING_PCT: float | None = Field(default=None, description="Funding/interest % per period.")
     COINDCX_SLIPPAGE_PCT: float | None = Field(default=None, description="Crypto slippage % (e.g. 0.05).")
 
+    # ── Crypto / Forex conversion ─────────────────────────────────────────────
+    USDINR_RATE: float | None = Field(
+        default=None,
+        description=(
+            "USD to INR conversion rate. Required to enable crypto trading. "
+            "Set to None (default) to disable crypto (OPEN ISSUE: USDT notional vs INR equity "
+            "in sizing/leverage is unresolved — crypto is disabled by engine guard until this is fixed)."
+        ),
+    )
+
     # ── Discord ───────────────────────────────────────────────────────────────
     DISCORD_WEBHOOK_URL: SecretStr = Field(default=SecretStr(""), description="Discord alert webhook.")
     DISCORD_BOT_TOKEN: SecretStr = Field(default=SecretStr(""), description="Discord bot token.")
@@ -550,7 +560,10 @@ SAFE_STARTUP_CONFIG_ALLOWLIST: tuple[str, ...] = (
     "ALLOWED_TIMEFRAMES",
     "SANITY_MAX_DEVIATION_PCT",
     "REACH_QUANTILE",
-    "FEE_VIABILITY_K",
+    # NOTE: FEE_VIABILITY_K is intentionally excluded from SAFE_STARTUP_CONFIG_ALLOWLIST.
+    # The field is retained in Settings for config compatibility but is NOT used by
+    # check_fee_viability() — the risk-capped fee_R model (Step 2) replaced the ATR-ratio
+    # formula. It will appear in the sanity report with an UNUSED flag instead.
     "TF_MIN_DAYS",
     "TF_MIN_TRADES",
     "TF_SWITCH_MARGIN_R",
@@ -608,7 +621,23 @@ def get_startup_config_sanity_report() -> dict[str, Any]:
         "QUOTE_MAX_AGE_SEC & ACTIVE_QUOTE_MAX_AGE_SEC: Sniper reads only ACTIVE_QUOTE_MAX_AGE_SEC (exec/position_manager.py:288,490)"
     )
 
-    # 4. Check active bounds vs proposed
+    # 4. FEE_VIABILITY_K is loaded but NOT used in check_fee_viability() since the
+    #    risk-capped fee_R model (Step 2) replaced the ATR-ratio formula.
+    flags.append(
+        "FEE_VIABILITY_K is loaded but NOT used in check_fee_viability() — "
+        "the risk-capped fee_R model replaced the ATR-ratio formula. "
+        "Safe to remove from PARAM_BOUNDS after owner confirmation. PARAM_BOUNDS entry retained."
+    )
+
+    # 5. USDINR_RATE / crypto guard
+    if getattr(settings, "USDINR_RATE", None) is None and getattr(settings, "CRYPTO_ENABLED", False):
+        flags.append(
+            "CRYPTO_ENABLED=True but USDINR_RATE is None — "
+            "crypto symbols will be refused by engine guard. "
+            "Set CRYPTO_ENABLED=false (or provide USDINR_RATE) to suppress this warning."
+        )
+
+    # 6. Check active bounds vs proposed
     active_bounds = dict(settings.PARAM_BOUNDS)
     if active_bounds.get("strategy_weight", (0.0, 1.0))[0] <= 0.0:
         flags.append("PARAM_BOUNDS.strategy_weight allows 0.0 lower bound (looser than proposed 0.05)")

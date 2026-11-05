@@ -74,6 +74,7 @@ def test_failed_fetch_triggers_freeze_and_alert() -> None:
         patch("core.engine.UpstoxDataClient.fetch_intraday_candles", return_value=[]),
         patch("core.engine.UpstoxDataClient.fetch_historical_candles", return_value=[]),
         patch("core.engine.DiscordAlerter.send_alert") as mock_alert,
+        patch("core.engine.TradingEngine._is_market_open", return_value=True),
     ):
         engine = TradingEngine()
         result = engine.run_cycle()
