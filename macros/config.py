@@ -572,7 +572,18 @@ def log_startup_config() -> dict[str, Any]:
         if hasattr(settings, name):
             safe[name] = getattr(settings, name)
     safe["_loaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    safe["EFFECTIVE_TIMEFRAME"] = effective_timeframe()
+    safe["WARMUP_SESSIONS"] = WARMUP_SESSIONS
     return safe
+
+
+def effective_timeframe() -> str:
+    """Resolve the bar timeframe. TIMEFRAME_MODE 'fixed' uses TIMEFRAME_DEFAULT."""
+    default = str(getattr(settings, "TIMEFRAME_DEFAULT", "5m") or "5m")
+    allowed = getattr(settings, "ALLOWED_TIMEFRAMES", ("5m", "15m"))
+    if default not in allowed:
+        default = "5m"
+    return default
 
 
 def get_startup_config_sanity_report() -> dict[str, Any]:
@@ -642,6 +653,18 @@ GRID_MIN_IMPROVEMENT_R: float = 0.15
 GRID_MIN_DAYS: int = 10
 GRID_MIN_TRADES: int = 30
 BANDIT_MIN_WEIGHT: float = 0.05
+
+# ── Warm-up / data-feed isolation (read-only; not env-overridable Settings) ──
+# 15m: ceil(51 / 25) = 3 sessions; 5m: ceil(51 / 75) = 1, 3 covers both TFs.
+WARMUP_SESSIONS: int = 3
+SESSION_BARS_5M: int = 75
+SESSION_BARS_15M: int = 25
+BACKFILL_INTERVAL: str = "1m"
+DATA_FEED_FAIL_RATIO: float = 0.50
+DATA_FEED_HEALTHY_CYCLES_TO_CLEAR: int = 2
+DATA_FEED_FREEZE_KEY: str = "macros:freeze:data_feed"
+DATA_FEED_HEALTHY_STREAK_KEY: str = "macros:data_feed:healthy_streak"
+LOSS_LIMIT_FREEZE_KEY: str = "macros:freeze:kill_switch"
 
 
 # Module-level read-only exports for convenience

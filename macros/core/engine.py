@@ -51,6 +51,7 @@ from exec.paper_broker import PaperBroker
 from risk_guard.client import RemoteRiskGuardClient
 from core.alerts.discord import DiscordAlerter
 from core.analysis.sanity import PriceSanityGuard
+from core.data.client_coindcx import CoinDCXDataClient
 from core.data.client_upstox import UpstoxDataClient
 from core.data.resampler import resample_1m_to_timeframe
 from login.upstox_login import get_redis_client
@@ -189,6 +190,7 @@ class TradingEngine:
         from exec.broker_factory import get_broker
         self.broker = get_broker(redis_client=self.r, alerter=self.alerter)
         self.upstox_client = UpstoxDataClient(redis_client=self.r)
+        self.coindcx_client = CoinDCXDataClient()
         self.sanity_guard = PriceSanityGuard(redis_client=self.r)
         self.alerter = DiscordAlerter()
 
@@ -368,22 +370,88 @@ class TradingEngine:
             sym = inst["symbol"]
             sector = inst["sector"]
             base_p = inst["price"]
+            is_crypto = inst.get("segment") == "CRYPTO" or inst.get("exchange") == "COINDCX" or "USDT" in sym
 
             if settings.MACROS_ENV == "dev":
                 candle_series = self.generate_candles_if_needed(sym, base_p)
                 prop_source = "synthetic"
+            elif is_crypto:
+                # Crypto market data fetching via CoinDCX
+                prop_source = "coindcx"
+                tf = "5m"
+                base_coin = sym[:-4] if sym.endswith("USDT") else sym
+                pair = f"B-{base_coin}_USDT"
+                resampled = self.coindcx_client.fetch_candles(pair=pair, symbol=sym, limit=100)
+                if not resampled or len(resampled) < 51:
+                    logger.warning("CoinDCX candle feed insufficient for %s (%d bars) — skipping symbol", sym, len(resampled) if resampled else 0)
+                    continue
+
+                # Publish completed candles to Redis candles:{tf}:{sym} and candles:5m:{sym}
+                try:
+                    c_dicts = [
+                        {
+                            "ts": c.ts.timestamp(),
+                            "open": c.open,
+                            "high": c.high,
+                            "low": c.low,
+                            "close": c.close,
+                            "volume": c.volume,
+                            "interval": tf,
+                            "source": prop_source,
+                        }
+                        for c in resampled
+                    ]
+                    self.r.set(f"candles:{tf}:{sym}", json.dumps(c_dicts[-100:]), ex=7200)
+                    self.r.set(f"candles:5m:{sym}", json.dumps(c_dicts[-100:]), ex=7200)
+                    self.r.set(f"market:price:{sym}", str(resampled[-1].close), ex=7200)
+                except Exception as r_pub_err:
+                    logger.debug("Failed publishing crypto candles to Redis: %s", r_pub_err)
+
+                candle_series = [
+                    {
+                        "ts": c.ts.timestamp(),
+                        "open": c.open,
+                        "high": c.high,
+                        "low": c.low,
+                        "close": c.close,
+                        "volume": c.volume,
+                    }
+                    for c in resampled
+                ]
             else:
-                # Real market data fetching
+                # Real equity market data fetching via Upstox
                 prop_source = "upstox_live"
                 raw_candles = self.upstox_client.fetch_intraday_candles(symbol=sym)
-                if not raw_candles:
-                    now = datetime.now(timezone.utc)
-                    raw_candles = self.upstox_client.fetch_historical_candles(
+
+                # C2: Determine target timeframe
+                tf = getattr(settings, "TIMEFRAME_DEFAULT", "5m")
+                if getattr(settings, "TIMEFRAME_MODE", "fixed_5m") == "fixed_15m":
+                    tf = "15m"
+
+                # Early-session guard: if intraday alone gives <51 resampled bars,
+                # supplement with up to 5 days of historical 1m candles so that
+                # compute_snapshot() has enough data for EMA-50 warm-up.
+                resampled_check = resample_1m_to_timeframe(
+                    raw_candles, timeframe=tf, exclude_in_progress=True
+                )
+                if len(resampled_check) < 51:
+                    now_hist = datetime.now(timezone.utc)
+                    hist_candles = self.upstox_client.fetch_historical_candles(
                         instrument_key=None,
                         symbol=sym,
-                        from_date=now - timedelta(days=2),
-                        to_date=now,
+                        from_date=now_hist - timedelta(days=5),
+                        to_date=now_hist,
                         interval="1minute",
+                    )
+                    # Merge by timestamp dedup; intraday candles take priority (more recent)
+                    by_ts: dict = {c.ts: c for c in hist_candles}
+                    for c in raw_candles:
+                        by_ts[c.ts] = c
+                    raw_candles = sorted(by_ts.values(), key=lambda c: c.ts)
+                    logger.debug(
+                        "run_cycle: supplemented intraday with historical for %s — total 1m bars: %d",
+                        sym,
+                        len(raw_candles),
                     )
 
                 if not raw_candles:
@@ -420,12 +488,18 @@ class TradingEngine:
                         "executed_trades_count": 0,
                     }
 
-                # C2: Resample 1m to target timeframe completed bars (5m or 15m)
-                tf = getattr(settings, "TIMEFRAME_DEFAULT", "5m")
-                if getattr(settings, "TIMEFRAME_MODE", "fixed_5m") == "fixed_15m":
-                    tf = "15m"
+                # Resample 1m → target timeframe (completed bars only)
                 resampled = resample_1m_to_timeframe(raw_candles, timeframe=tf, exclude_in_progress=True)
                 if not resampled:
+                    continue
+
+                # Guard: skip symbol if still insufficient bars after merge (don't crash cycle)
+                if len(resampled) < 51:
+                    logger.warning(
+                        "run_cycle: insufficient bars for %s after merge (%d < 51) — skipping symbol",
+                        sym,
+                        len(resampled),
+                    )
                     continue
 
                 # Publish real completed candles to Redis candles:{tf}:{sym} and candles:5m:{sym}
@@ -471,12 +545,13 @@ class TradingEngine:
 
             # C3: Fee-viability pre-screen gate
             from core.analysis.screener import check_fee_viability
+            product_type = "crypto" if is_crypto else "equity_intraday"
             is_viable, req_sl_pct, max_allowed_sl_pct = check_fee_viability(
                 price=snapshot.last_close,
                 atr=snapshot.atr_14,
                 max_cost_r=getattr(settings, "MAX_COST_R", 0.25),
                 fee_viability_k=getattr(settings, "FEE_VIABILITY_K", 0.75),
-                product="equity_intraday",
+                product=product_type,
             )
             if not is_viable:
                 logger.info(

@@ -251,8 +251,15 @@ def check_fee_viability(
     if price <= 0.0 or atr <= 0.0:
         return False, 0.0, 0.0
 
-    from exec.fees import calculate_round_trip_fees
-    fee_res = calculate_round_trip_fees(price, price, product=product)
+    from exec.fees import CryptoFeesUnsetError, calculate_round_trip_fees, is_crypto_fee_configured
+
+    if product in ("crypto", "equity_crypto") and not is_crypto_fee_configured():
+        return False, 1.0, 0.0
+
+    try:
+        fee_res = calculate_round_trip_fees(price, price, product=product)
+    except CryptoFeesUnsetError:
+        return False, 1.0, 0.0
     fees_per_share = fee_res.total_fee
 
     required_sl_pct = fees_per_share / (max_cost_r * price)

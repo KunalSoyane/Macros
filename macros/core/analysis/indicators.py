@@ -19,6 +19,20 @@ from __future__ import annotations
 from typing import NamedTuple
 import math
 
+# EMA-9/21/50, RSI/ATR-14, Donchian-20. MIN_BARS_REQUIRED = max + 1 = 51.
+INDICATOR_WINDOWS: tuple[int, ...] = (9, 21, 50, 14, 20)
+MIN_BARS_REQUIRED: int = max(INDICATOR_WINDOWS) + 1
+
+
+class InsufficientBarsError(ValueError):
+    """Raised when a symbol has fewer bars than MIN_BARS_REQUIRED after warm-up."""
+
+    def __init__(self, symbol: str, needed: int, got: int) -> None:
+        self.symbol = symbol
+        self.needed = needed
+        self.got = got
+        super().__init__(f"compute_snapshot({symbol!r}): need at least {needed} bars, got {got}")
+
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -34,26 +48,35 @@ def atr(
     lows: list[float],
     closes: list[float],
     period: int = 14,
+    session_open_indices: set[int] | None = None,
 ) -> float:
     """
     Average True Range using Wilder's exponential smoothing.
 
     Returns the ATR for the *last* bar given the price history.
     Raises ValueError if fewer than ``period + 1`` bars are provided.
+
+    Overnight gap rule: if index i is a session-open bar (IST date change vs the
+    previous bar), true range is high-low only — |H-prev_close| and |L-prev_close|
+    are excluded so the overnight gap does not inflate ATR.
     """
     n = len(highs)
     if n != len(lows) or n != len(closes):
         raise ValueError("highs, lows, closes must be the same length")
     _require(highs, "atr", period + 1)
+    opens = session_open_indices or set()
 
     # True Ranges
     trs: list[float] = []
     for i in range(1, n):
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        )
+        if i in opens:
+            tr = highs[i] - lows[i]
+        else:
+            tr = max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
         trs.append(tr)
 
     # Seed: simple average of first `period` TRs
@@ -402,22 +425,48 @@ def compute_snapshot(
     lows: list[float],
     closes: list[float],
     volumes: list[float],
+    *,
+    opens: list[float] | None = None,
+    today_highs: list[float] | None = None,
+    today_lows: list[float] | None = None,
+    today_closes: list[float] | None = None,
+    today_volumes: list[float] | None = None,
+    today_opens: list[float] | None = None,
+    session_open_indices: set[int] | None = None,
+    prior_close: float | None = None,
 ) -> TechnicalSnapshot:
     """
     Compute all standard indicators for one symbol in one pass.
-    Requires at least 51 bars (for EMA-50 warm-up).
+
+    Trend/volatility (EMA, RSI, ATR, Donchian) use the concatenated series.
+    Session features (VWAP, opening range, day high/low, gap) use today only.
+    Requires at least MIN_BARS_REQUIRED bars (largest indicator window + 1).
     """
-    if len(closes) < 51:
-        raise ValueError(
-            f"compute_snapshot({symbol!r}): need at least 51 bars, got {len(closes)}"
-        )
+    needed = MIN_BARS_REQUIRED
+    if len(closes) < needed:
+        raise InsufficientBarsError(symbol, needed, len(closes))
     lc = closes[-1]
-    atr_val = atr(highs, lows, closes, 14)
+    atr_val = atr(highs, lows, closes, 14, session_open_indices=session_open_indices)
     # Donchian channel is computed on preceding bars (excluding current bar) to detect true breakout
     prior_highs = highs[:-1] if len(highs) > 20 else highs
     prior_lows = lows[:-1] if len(lows) > 20 else lows
     dc = donchian(prior_highs, prior_lows, 20 if len(prior_highs) >= 20 else len(prior_highs))
-    vwap_val = vwap(highs[-50:], lows[-50:], closes[-50:], volumes[-50:])
+
+    sess_h = today_highs if today_highs is not None else highs
+    sess_l = today_lows if today_lows is not None else lows
+    sess_c = today_closes if today_closes is not None else closes
+    sess_v = today_volumes if today_volumes is not None else volumes
+    sess_o = today_opens if today_opens is not None else opens
+    vwap_val = vwap(sess_h, sess_l, sess_c, sess_v) if sess_h else lc
+
+    or_high = max(sess_h[:3]) if sess_h else None
+    or_low = min(sess_l[:3]) if sess_l else None
+    day_high = max(sess_h) if sess_h else 0.0
+    day_low = min(sess_l) if sess_l else 0.0
+    gap_pct = 0.0
+    if prior_close and prior_close > 0 and sess_o:
+        gap_pct = (sess_o[0] - prior_close) / prior_close * 100.0
+
     return TechnicalSnapshot(
         symbol=symbol,
         ema_9=ema(closes, 9),
@@ -429,4 +478,9 @@ def compute_snapshot(
         vwap=vwap_val,
         donchian=dc,
         last_close=lc,
+        opening_range_high=or_high,
+        opening_range_low=or_low,
+        high=day_high,
+        low=day_low,
+        gap_pct=gap_pct,
     )

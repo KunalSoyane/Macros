@@ -73,6 +73,69 @@ class MarketDataCollector:
         logger.info("Instruments seeded successfully: %s", mapping)
         return mapping
 
+    def seed_instruments_list(self, items: list[dict[str, Any]]) -> dict[str, int]:
+        """Ensure the given instrument dicts exist; returns symbol -> id."""
+        mapping: dict[str, int] = {}
+        with get_db_session() as session:
+            for item in items:
+                stmt = select(Instrument).where(Instrument.symbol == item["symbol"])
+                inst = session.scalars(stmt).first()
+                if not inst:
+                    inst = Instrument(
+                        symbol=item["symbol"],
+                        exchange=item.get("exchange", "NSE"),
+                        segment=item.get("segment", "EQUITY"),
+                        sector=item.get("sector"),
+                        lot_size=1,
+                        tick_size=0.05,
+                        is_active=True,
+                    )
+                    session.add(inst)
+                    session.flush()
+                mapping[inst.symbol] = inst.id
+        return mapping
+
+    def backfill_warmup_1m(
+        self,
+        instruments: list[dict[str, Any]],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """
+        Fetch and store 1-minute candles for warm-up. Idempotent per IST date.
+        Called at process start (including mid-session) and while market is closed
+        before the next open. ingest_symbol_candles is not otherwise scheduled.
+        """
+        from config import BACKFILL_INTERVAL, WARMUP_SESSIONS
+        from core.data.warmup import session_date_ist
+
+        today = session_date_ist(now or datetime.now(timezone.utc))
+        flag = f"macros:warmup:backfill:{today.isoformat()}"
+        try:
+            if self.r.get(flag):
+                logger.info("Warm-up 1m backfill already completed for %s", today.isoformat())
+                return {"status": "skipped", "date": today.isoformat()}
+        except Exception as exc:
+            logger.debug("Backfill flag read failed: %s", exc)
+
+        days = max(10, WARMUP_SESSIONS * 4)
+        mapping = self.seed_instruments_list(instruments)
+        counts: dict[str, int] = {}
+        for symbol, inst_id in mapping.items():
+            if str(symbol).endswith("USDT"):
+                continue
+            counts[symbol] = self.ingest_symbol_candles(symbol, inst_id, days=days)
+        try:
+            self.r.set(flag, "1", ex=60 * 60 * 48)
+        except Exception as exc:
+            logger.debug("Backfill flag write failed: %s", exc)
+        logger.info(
+            "Warm-up 1m backfill complete date=%s interval=%s symbols=%d",
+            today.isoformat(),
+            BACKFILL_INTERVAL,
+            len(counts),
+        )
+        return {"status": "ok", "date": today.isoformat(), "counts": counts}
+
     def ingest_symbol_candles(
         self,
         symbol: str,

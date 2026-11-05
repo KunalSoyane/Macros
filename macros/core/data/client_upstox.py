@@ -21,6 +21,30 @@ logger = logging.getLogger(__name__)
 UPSTOX_V2_BASE = "https://api.upstox.com/v2"
 
 
+class MarketDataAuthError(Exception):
+    """Upstox returned 401/403 — systemic, freeze new entries."""
+
+    def __init__(self, status_code: int, symbol: str) -> None:
+        self.status_code = status_code
+        self.symbol = symbol
+        super().__init__(f"Upstox auth error {status_code} for {symbol}")
+
+
+class MarketDataUnreachableError(Exception):
+    """Network/timeout talking to Upstox."""
+
+    def __init__(self, symbol: str, cause: str) -> None:
+        self.symbol = symbol
+        self.cause = cause
+        super().__init__(f"Upstox unreachable for {symbol}: {cause}")
+
+
+def _raise_for_upstox_status(status_code: int, symbol: str, body: str) -> None:
+    if status_code in (401, 403):
+        raise MarketDataAuthError(status_code, symbol)
+    logger.warning("Upstox API returned status %d for %s: %s", status_code, symbol, body)
+
+
 class UpstoxDataClient:
     """Fetches historical and intraday candles from Upstox V2 API."""
 
@@ -114,8 +138,11 @@ class UpstoxDataClient:
                         )
                     candles.sort(key=lambda c: c.ts)
                     return self.validator.validate_series(candles)
-                else:
-                    logger.warning("Upstox historical API returned status %d for %s: %s", resp.status_code, symbol, resp.text)
+                _raise_for_upstox_status(resp.status_code, symbol, resp.text)
+        except (MarketDataAuthError, MarketDataUnreachableError):
+            raise
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise MarketDataUnreachableError(symbol, str(exc)) from exc
         except Exception as exc:
             logger.warning("Upstox historical candles query error for %s: %s", symbol, exc)
 
@@ -172,8 +199,11 @@ class UpstoxDataClient:
                         )
                     candles.sort(key=lambda c: c.ts)
                     return self.validator.validate_series(candles)
-                else:
-                    logger.warning("Upstox intraday query failed (%d) for %s: %s", resp.status_code, symbol, resp.text)
+                _raise_for_upstox_status(resp.status_code, symbol, resp.text)
+        except (MarketDataAuthError, MarketDataUnreachableError):
+            raise
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise MarketDataUnreachableError(symbol, str(exc)) from exc
         except Exception as exc:
             logger.warning("Upstox intraday request error for %s: %s", symbol, exc)
 

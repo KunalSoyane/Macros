@@ -128,7 +128,8 @@ class PostMarketScheduler:
                 wait_secs = self._secs_until_next_trigger()
                 next_ist = now_ist + timedelta(seconds=wait_secs)
                 logger.info(
-                    "PostMarketScheduler: market active / awaiting 15:45 IST — next run in %.0fs (~ %s IST)",
+                    "PostMarketScheduler: market active / awaiting %s IST — next run in %.0fs (~ %s IST)",
+                    self.run_time.strftime("%H:%M"),
                     wait_secs,
                     next_ist.strftime("%Y-%m-%d %H:%M:%S"),
                 )
