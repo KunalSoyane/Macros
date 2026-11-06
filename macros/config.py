@@ -184,7 +184,7 @@ class Settings(BaseSettings):
 
     # ── Kronos optional ML signal ─────────────────────────────────────────────
     KRONOS_ENABLED: bool = Field(
-        default=False, description="Enable optional Kronos ML prediction signal."
+        default=True, description="Enable optional Kronos ML prediction signal."
     )
     KRONOS_MODEL_ID: str = Field(
         default="NeoQuasar/Kronos-mini", description="HuggingFace model repository ID."
@@ -194,6 +194,15 @@ class Settings(BaseSettings):
     )
     KRONOS_SERVICE_URL: str = Field(
         default="http://kronos:8001", description="Kronos prediction microservice URL."
+    )
+    KRONOS_SCORE_INFLUENCE_CAP: float = Field(
+        default=0.15,
+        description=(
+            "Maximum confidence delta the Kronos ML signal can apply per proposal "
+            "(±cap, independent of LLM_SCORE_INFLUENCE_CAP=0.20). "
+            "Combined maximum shift from base confidence = ±0.35. "
+            "Read-only: never modified by the learner."
+        ),
     )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -555,6 +564,7 @@ SAFE_STARTUP_CONFIG_ALLOWLIST: tuple[str, ...] = (
     "UPSTOX_ORDER_TYPE",
     "UPSTOX_POLL_TIMEOUT_SEC",
     "LLM_SCORE_INFLUENCE_CAP",
+    "KRONOS_SCORE_INFLUENCE_CAP",
     "LEARN_MIN_TRADES",
     "ROLLBACK_TOLERANCE",
     "ROLLBACK_WINDOW_TRADES",

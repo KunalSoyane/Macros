@@ -199,6 +199,14 @@ class TradingEngine:
         }
         self.sanity_guard = PriceSanityGuard(redis_client=self.r)
         self.alerter = DiscordAlerter()
+        # Kronos ML signal client (non-fatal; returns None when disabled or on failure)
+        from core.research.kronos_client import KronosClient
+        self.kronos_client: KronosClient = KronosClient()
+        logger.info(
+            "Kronos ML signal: %s (service_url=%s)",
+            "ENABLED" if self.kronos_client.is_enabled else "DISABLED",
+            self.kronos_client.service_url,
+        )
         # Step 0c: purge any contaminated crypto candle keys from Redis (once per process start).
         self._purge_contaminated_crypto_candles()
         # Cache for lazy instrument creation and 1m candle high-water mark
@@ -600,6 +608,8 @@ class TradingEngine:
         scanned_count = 0
         feed_failures = 0
         first_failed_sym: str | None = None
+        # Kronos per-symbol signals accumulated during this cycle; applied after LLM enrichment
+        kronos_signals: dict[str, dict | None] = {}
 
         for inst in DEFAULT_ACTIVE_INSTRUMENTS:
             # Skip disabled segments according to configuration flags
@@ -796,6 +806,27 @@ class TradingEngine:
             lows = [c["low"] for c in candle_series]
             closes = [c["close"] for c in candle_series]
             volumes = [c["volume"] for c in candle_series]
+
+            # Kronos ML signal — fetched once per symbol, non-fatal
+            # Result stored in kronos_signals[sym] and applied to EnrichedProposals after LLM enrichment.
+            try:
+                _kron = self.kronos_client.get_prediction(
+                    symbol=sym,
+                    cycle_id=cycle_id,
+                    candles=candle_series,
+                )
+                kronos_signals[sym] = _kron
+                if _kron:
+                    logger.debug(
+                        "kronos_signal sym=%s direction=%s confidence=%.3f fallback=%s",
+                        sym,
+                        _kron.get("direction"),
+                        float(_kron.get("confidence", 0.0)),
+                        _kron.get("is_fallback", False),
+                    )
+            except Exception as _k_err:
+                logger.debug("Kronos signal fetch failed for %s: %s", sym, _k_err)
+                kronos_signals[sym] = None
 
             snapshot = compute_snapshot(sym, highs, lows, closes, volumes)
             regime = self.regime_classifier.classify([snapshot])
@@ -1048,6 +1079,27 @@ class TradingEngine:
         if enriched_list:
             logger.info("Writing %d research enrichments to PostgreSQL database...", len(enriched_list))
             self.allocator.persist_enrichments(enriched_list)
+
+        # Step 4b: Apply Kronos ML signal deltas (non-fatal; zero delta when disabled/unavailable)
+        if enriched_list and getattr(settings, "KRONOS_ENABLED", False):
+            from core.research.enricher import apply_kronos_signal
+            kronos_enriched: list[EnrichedProposal] = []
+            for ep in enriched_list:
+                kron_res = kronos_signals.get(ep.proposal.symbol)
+                ep_final = apply_kronos_signal(ep, kron_res)
+                kronos_enriched.append(ep_final)
+                if ep_final.kronos_delta != 0.0:
+                    logger.info(
+                        "🤖 Kronos adjusted %s: direction=%s kron_conf=%.3f "
+                        "delta=%+.4f final_conf=%.4f (was %.4f after LLM)",
+                        ep_final.proposal.symbol,
+                        ep_final.kronos_direction,
+                        ep_final.kronos_confidence,
+                        ep_final.kronos_delta,
+                        ep_final.adjusted_confidence,
+                        ep.adjusted_confidence,
+                    )
+            enriched_list = kronos_enriched
 
         # Step 5: Allocator Selection & Risk Guard Vetting
         allocation = self.allocator.allocate_enriched(enriched_list)

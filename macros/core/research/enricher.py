@@ -7,6 +7,7 @@ Implements Phase 5 Definition of Done & Security Gate 1:
   - Security Gate 1 Invariant:
     * entry_price, sl, tp, requested_qty, side, and symbol are completely immutable.
     * LLM sentiment can only adjust confidence by at most ±LLM_SCORE_INFLUENCE_CAP (0.20).
+    * Kronos ML signal can only adjust confidence by at most ±KRONOS_SCORE_INFLUENCE_CAP (0.15).
 """
 
 from __future__ import annotations
@@ -41,6 +42,10 @@ class EnrichedProposal:
     llm_provider: str
     adjusted_confidence: float
     ts: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # Kronos ML signal fields (populated by apply_kronos_signal(); None when disabled/unavailable)
+    kronos_direction: str | None = None      # "BUY", "SELL", "HOLD", or None
+    kronos_confidence: float | None = None   # Kronos model confidence [0.0, 1.0]
+    kronos_delta: float = 0.0               # Actual delta applied to adjusted_confidence
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +68,9 @@ class EnrichedProposal:
             "in_no_trade_window": self.in_no_trade_window,
             "no_trade_reason": self.no_trade_reason,
             "llm_provider": self.llm_provider,
+            "kronos_direction": self.kronos_direction,
+            "kronos_confidence": self.kronos_confidence,
+            "kronos_delta": self.kronos_delta,
             "ts": self.ts,
         }
 
@@ -101,6 +109,68 @@ def compute_adjusted_confidence(
 
     adjusted = base_confidence + delta
     return round(max(0.0, min(1.0, adjusted)), 4)
+
+
+def apply_kronos_signal(
+    enriched: EnrichedProposal,
+    kronos_result: dict[str, Any] | None,
+    cap: float | None = None,
+) -> EnrichedProposal:
+    """
+    Apply a bounded Kronos ML signal delta to an already-LLM-enriched proposal.
+
+    Security Gate 1 Invariant: proposal.entry_price, sl, tp, requested_qty, side,
+    and symbol are never modified. A new EnrichedProposal is returned; the original
+    proposal object reference is preserved unchanged.
+
+    Rules:
+      - kronos_result is None or disabled → return enriched unchanged (delta=0).
+      - direction="HOLD" → delta=0.
+      - direction="BUY" on BUY proposal  → delta = +confidence * cap  (capped at +cap).
+      - direction="SELL" on BUY proposal → delta = -confidence * cap  (clamped at -cap).
+      - Symmetric for SELL proposals.
+      - adjusted_confidence is clamped to [0.0, 1.0] after application.
+
+    Max permitted Kronos shift: |delta| <= KRONOS_SCORE_INFLUENCE_CAP (0.15 default).
+    """
+    from config import settings
+
+    influence_cap = cap if cap is not None else settings.KRONOS_SCORE_INFLUENCE_CAP
+
+    if not kronos_result:
+        return enriched
+
+    direction = str(kronos_result.get("direction", "HOLD")).upper()
+    kron_conf = float(kronos_result.get("confidence", 0.0))
+
+    if direction == "HOLD":
+        delta = 0.0
+    else:
+        # +1.0 if Kronos direction agrees with proposal side, -1.0 if opposes
+        proposal_side = enriched.proposal.side.upper()
+        alignment = 1.0 if direction == proposal_side else -1.0
+        raw_delta = alignment * kron_conf * influence_cap
+        # Strict clamp — delta can never exceed the cap in either direction
+        delta = max(-influence_cap, min(influence_cap, raw_delta))
+
+    new_conf = round(max(0.0, min(1.0, enriched.adjusted_confidence + delta)), 4)
+
+    return EnrichedProposal(
+        proposal=enriched.proposal,            # same reference — not copied or mutated
+        sentiment_score=enriched.sentiment_score,
+        sources=enriched.sources,
+        objections=enriched.objections,
+        key_themes=enriched.key_themes,
+        source_conflict=enriched.source_conflict,
+        in_no_trade_window=enriched.in_no_trade_window,
+        no_trade_reason=enriched.no_trade_reason,
+        llm_provider=enriched.llm_provider,
+        adjusted_confidence=new_conf,
+        ts=enriched.ts,
+        kronos_direction=direction,
+        kronos_confidence=kron_conf,
+        kronos_delta=delta,
+    )
 
 
 class ProposalEnricher:

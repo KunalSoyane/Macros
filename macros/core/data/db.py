@@ -75,3 +75,24 @@ def create_all_tables(engine: Engine | None = None) -> None:
     eng = engine or get_engine()
     Base.metadata.create_all(bind=eng)
     logger.info("All metadata tables verified/created.")
+    # Idempotent migrations — ADD COLUMN IF NOT EXISTS is a no-op on existing columns.
+    _run_migrations(eng)
+
+
+def _run_migrations(eng: Engine) -> None:
+    """Apply incremental schema migrations that cannot be expressed in SQLAlchemy declarative models."""
+    from sqlalchemy import text as _text
+
+    migrations = [
+        # Phase 10 Kronos: persist ML signal alongside LLM enrichment
+        """
+        ALTER TABLE proposal_enrichments
+            ADD COLUMN IF NOT EXISTS kronos_signal JSONB;
+        """,
+    ]
+    with eng.begin() as conn:
+        for stmt in migrations:
+            try:
+                conn.execute(_text(stmt.strip()))
+            except Exception as mig_err:
+                logger.warning("Migration step skipped (may already exist): %s", mig_err)
