@@ -30,23 +30,27 @@
 | Dashboard | FastAPI + Jinja server-rendered pages + small local JS (charts bundled, no CDN), bound to 127.0.0.1 | No phone access wanted; smallest attack surface |
 | Alerts/commands | Discord webhook (alerts) + bot (owner-only commands) | Owner's choice |
 | Backtest | Own event-driven engine, same fee/slippage model as paper broker | One cost model everywhere |
-| Optional model | Kronos-mini/small (HuggingFace) in Docker profile `kronos` | Optional signal; CPU/RAM heavy on 8 GB |
+| ML Signal Model | Kronos transformer (`NeoQuasar/Kronos-mini` via HuggingFace) | Directional advisory signal integrated in `macros-core`; runs in-process or via `kronos` microservice container |
 | Container | Docker Compose, profiles: `core`, `login`, `kronos` | Owner's usual workflow |
 
 ## System flow (one trading cycle)
 
 ![architecture](architecture.png)
 
-1. Scheduler ticks (cycle 5 min; monitor 30 s; sector re-eval 30 min; learner after trades and nightly).
-2. Data agent pulls candles, validates (staleness, gaps, outliers), resamples to 5 min, stores and caches.
-3. Regime agent classifies the market; sector ranker picks the sector (bullish or bearish bias gives long/short side preference); screener takes top N symbols, drops unaffordable ones.
-4. Research agent gathers news/notices from several sources and asks the LLM for bounded JSON scores; macro/events agent flags no-trade windows.
-5. Strategy agents (momentum, mean reversion, breakout, plus plugins) emit **5 proposals** with entry, SL, TP, requested size.
-6. Devil's-advocate (LLM, text only) lists objections; confidence is reduced by a bounded amount. Allocator ranks and keeps **2**.
-7. `risk-guard` checks hard caps, shrinks size/tightens to fit, or rejects with a reason; on pass it signs the order (HMAC).
-8. Execution agent verifies the signature and sends to PaperBroker (v1) — or a live broker connector (disabled in v1).
-9. Position monitor (30 s) trails stops, applies TP/SL/time stops, intraday square-off at 15:20, no entries after 15:00.
-10. Learner updates bounded parameters, rolls back on degradation, reports to Discord. Every step writes to the audit tables.
+1. **Scheduler tick:** Cycle ticks every 5 min; position monitor every 30 s; sector re-evaluation every 30 min; session finalizer at ~15:32 IST; learner post-market at 15:45 IST.
+2. **Data ingestion & persistence:** Candles pulled from Upstox (NSE/BSE) or CoinDCX (crypto). Real raw completed 1-minute bars are persisted to PostgreSQL (`candles` table) with per-symbol high-water mark filters, resampled to 5m/15m, and published to Redis (`candles:{tf}:{sym}`). Data feed failure ratio $\ge 50\%$ sets a temporary freeze (`macros:freeze:data_feed`), auto-clearing after 2 consecutive healthy cycles.
+3. **Fee-viability pre-screen gate:** Screened symbols pass `check_fee_viability()` before strategy execution. Applies risk-capped cost model with tick-snapping, worst-case fill sizing (entry $+ 0.05\%$ slippage, SL $- 0.05\%$ slippage), and exact statutory charges. Evaluations are recorded in `viability_observations`.
+4. **Regime & sector selection:** Market regime is classified (trending, ranging, high volatility, risk-off); sector ranker picks focus sector; screener takes top N liquid symbols.
+5. **Strategy generation:** Built-in self-tuning strategies (ORB, VWAP Pullback, Gap-and-Go, Sector RS, Squeeze Breakout, Mean Reversion, Donchian Breakout) emit trade proposals with entry, SL, TP, and requested sizing inside hard caps.
+6. **Research enrichment & Kronos signal:**
+   - Multi-source RSS feeds/news evaluated by LLM router (Gemini, Groq, OpenRouter) into bounded sentiment scores ($\pm \text{LLM\_SCORE\_INFLUENCE\_CAP} = 0.20$); devil's advocate applies critiques; macro calendar flags no-trade event windows.
+   - Per-symbol Kronos directional prediction retrieved via `KronosClient`. Bounded delta ($\pm \text{KRONOS\_SCORE\_INFLUENCE\_CAP} = 0.15$) applied via `apply_kronos_signal()` post-LLM enrichment. Direction-aligned (+cap for agreement, -cap for opposition, 0 for HOLD). Proposal trade parameters (price, SL, TP, qty) remain strictly immutable (Security Gate 1).
+7. **Allocator selection:** Candidate proposals ranked by `adjusted_confidence` descending. Top 2 non-blackout proposals with positive edge over friction are selected. Enrichments (including `kronos_signal` JSONB) and decisions persisted to DB.
+8. **Risk-guard vetting:** Isolated `risk-guard` container verifies hard caps (daily loss, equity floor, single-trade risk, sector budget, leverage). Shrinks size before blocking; signs approved orders with HMAC-SHA256.
+9. **Execution & monitoring:** Execution service verifies HMAC signature and submits orders to PaperBroker. Position monitor (30 s) manages trailing stops, SL/TP exits, 15:00 entry cutoff, and 15:20 intraday square-off.
+10. **Session finalizer & Learner update:**
+    - At ~15:32 IST, the data service session finalizer audits the day's full 1m series, validates continuity and OHLC sanity, and writes a `session_finalized` DB marker.
+    - Post-market scheduler in `macros-learner` (15:45 IST) triggers solely on the `session_finalized` marker. Resolves shadow proposals, updates empirical-Bayes bandit, runs grid optimizer, evaluates dual-gate rollback, and commits/reverts versioned parameters.
 
 Policy "never reject everything silently": risk-guard prefers shrink over block; if nothing passes, the dashboard and Discord say exactly why. It does **not** force a trade.
 
@@ -80,17 +84,21 @@ macros/
 | Table | Key columns / purpose |
 |---|---|
 | instruments | symbol, exchange (NSE/BSE/COINDCX), segment, sector, lot/tick size, flags |
-| candles | instrument_id, ts, o/h/l/c/v, interval, source |
+| candles | instrument_id, ts, o/h/l/c/v, interval, source (raw 1m and resampled bars) |
+| session_finalized | date (PK), symbols_ok, symbols_failed, finalized_at (gating marker for learner) |
+| viability_observations | obs_date, symbol, exchange, timeframe, atr_pct, branch, stop_pct, qty, notional, fees, fee_R, viable, reject_reason, last_seen, eval_count |
 | regime_snapshots, sector_scores | ts, label/score, inputs |
 | research_items | source, url, hash, published_at, summary, sentiment, llm_model |
 | strategies | name, version, params, enabled, weight |
 | proposals | cycle_id, strategy, symbol, side, entry, sl, tp, requested_risk, confidence, reasoning |
+| proposal_enrichments | proposal_id, cycle_id, symbol, sentiment_score, adjusted_confidence, objections, kronos_signal (JSONB), ts |
 | decisions | proposal_id, devils_advocate_notes, allocator_rank, risk_verdict, shrink_applied, reject_reason |
 | orders, fills | idempotency key, signature check result, broker, fees breakdown, slippage |
 | positions, trades | entry/exit, MFE/MAE, net PnL, strategy, params snapshot |
 | equity_snapshots | ts, equity, daily_pnl, freeze state |
-| learned_params, param_changes | versioned values, bounds checked, reason, rollback pointer |
-| predictions | model/agent, symbol, horizon, predicted, realised (for calibration) |
+| params_versions, learner_parameters, learner_history | versioned values, bounds checked, reason, rollback pointer |
+| learner_runs | run_date, attempt, outcome, is_superseded, changes_count, rollback_triggered, metrics |
+| predictions | model/agent, symbol, horizon, predicted, realised, is_shadow, cost_r, breakeven_p, params_version, is_fault |
 | backtest_runs | strategy, range, costs model, metrics |
 | app_logs, metrics, alerts, audit_log | Logs tab, health, Discord history, append-only audit |
 
@@ -103,10 +111,10 @@ All in `.env`/`config.py`; the learner has no write path to either. **stated** =
 | Key | Default | Source |
 |---|---|---|
 | MACROS_ENV | paper (dev/paper/live) | stated |
-| START_CAPITAL_INR | 1000 | stated |
-| DAILY_LOSS_LIMIT_INR | 100 | stated |
-| EQUITY_FLOOR_INR | 800 | stated |
-| MAX_LEVERAGE | 5 | stated |
+| START_CAPITAL_INR | 10000.0 | stated |
+| DAILY_LOSS_LIMIT_INR | 1000.0 | stated |
+| EQUITY_FLOOR_INR | 8000.0 | stated |
+| MAX_LEVERAGE | 5.0 | stated |
 | PROPOSALS_PER_CYCLE / SELECTED_PER_CYCLE | 5 / 2 | stated |
 | CYCLE_SECONDS / MONITOR_SECONDS / SECTOR_REEVAL_MIN | 300 / 30 / 30 | stated |
 | ENTRY_CUTOFF / INTRADAY_SQUAREOFF (IST) | 15:00 / 15:20 | stated |
@@ -116,6 +124,10 @@ All in `.env`/`config.py`; the learner has no write path to either. **stated** =
 | SECTOR_RISK_BUDGET_PCT | 3.0 | proposed |
 | MAX_ORDERS_PER_SEC | 2 | proposed (exchange threshold cited in sources is 10) |
 | LLM_SCORE_INFLUENCE_CAP | 0.20 | proposed |
+| KRONOS_SCORE_INFLUENCE_CAP | 0.15 | proposed |
+| MAX_COST_R | 0.25 | proposed |
+| DATA_FEED_FAIL_RATIO | 0.50 | proposed |
+| DATA_FEED_HEALTHY_CYCLES_TO_CLEAR | 2 | proposed |
 | LEARN_MIN_TRADES / ROLLBACK_TOLERANCE | 30 / configurable | proposed |
 | PARAM_BOUNDS | min/max for every learnable parameter | proposed, owner edits |
 

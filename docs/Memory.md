@@ -2,21 +2,39 @@
 > Update at the end of every session. Keep short. The AI coding tool must keep this file current.
 
 ## Current status
-- Phase: **Continuous Self-Tuning & Memory Architecture (Phase C COMPLETE)** → Full implementation of all 7 pillars and 7-step roadmap.
-- Last completed: Phase C verification — **448 passed, 18 skipped, 0 failed** across all 466 tests. Key implementations:
-  1. `config.py`: Added 7 parameters (`ROLLBACK_WINDOW_TRADES=40`, `ROLLBACK_ABS_TOLERANCE_R=0.35`, `PARAM_DRIFT_CAP_PCT=0.30`, `LEARNER_COOLDOWN_DAYS=5`, `MAX_TRADES_PER_DAY=6`, `SHADOW_WEIGHT=0.5`, `PARAM_CONSTRAINTS`).
-  2. `migrations/versions/20261029_09_009_self_tuning_schema.py`: Tables `params_versions`, `learner_runs`, added 5 columns to `predictions`, and `extra_data` to `learner_parameters`.
-  3. `core/learner/constraints.py`: Cross-parameter relational constraint evaluator before parameter writes.
-  4. `core/learner/shadow_resolver.py`: Next-candle Open ± 0.05% slippage entry, intra-candle SL-first resolution, Brier error fault tagging.
-  5. `core/learner/idle_backtester.py`: Stationary 5-day block-bootstrap (200 replications) preserving autocorrelation.
-  6. `core/learner/rollback.py`: `DualGateRollback` (`ΔR < -0.35R` AND `LCB_95%(ΔR) < 0` over 40-trade window).
-  7. `core/learner/bandit.py`: Empirical-Bayes hyper-prior pooling across `(strategy, regime, volatility)` triplets + DB state persistence.
-  8. `core/learner/optimizer.py`: `GridOptimizer` with 12/16-pair discrete grid and One-Change-Per-Run rule.
-  9. `core/strategies/runner.py`: Full funnel proposal logging (selected + shadow) with `cost_r` and `breakeven_p`.
-  10. `core/learner/orchestrator.py` & `scheduler.py`: Daily post-market execution at 15:30 IST wired into `core/main.py`.
+- Phase: **Kronos Prediction Engine Integration (COMPLETE) & Data Pipeline Hardening**
+- Last completed: 
+  1. **Phase 10 — Kronos Transformer Prediction Engine Integration (2026-11-06)**:
+     - Config: Added `KRONOS_SCORE_INFLUENCE_CAP = 0.15` (independent of `LLM_SCORE_INFLUENCE_CAP = 0.20`, read-only to learner).
+     - Models & Enrichment: Extended `EnrichedProposal` with `kronos_direction`, `kronos_confidence`, and `kronos_delta`. Implemented `apply_kronos_signal()` free function in `core/research/enricher.py` enforcing strict trade parameter immutability (Security Gate 1) and side-aligned delta application (+cap for agreement, -cap for opposition, 0 for HOLD).
+     - Engine & Allocator: `KronosClient` initialized in `TradingEngine.__init__`. Signals retrieved once per symbol during `run_cycle()` in `macros-core`, applied post-LLM enrichment. JSONB `kronos_signal` column persisted to `proposal_enrichments` via `allocator.py` with idempotent DB migration.
+     - Tests: 18 integration tests in `tests/test_kronos_engine_integration.py` passing 100%; 100/100 regression test suite green.
+  2. **Data Pipeline & Persistence Overhaul (2026-11-05)**:
+     - 1m raw candle persistence to PostgreSQL from `TradingEngine` (`_persist_completed_1m_candles`) gated by an in-memory high-water mark initialized via `SELECT max(ts)`.
+     - Lazy instrument creation and daily-refreshed in-memory cache (`Instrument` table).
+     - Session finalizer (`core/data/session_finalizer.py`): executes at ~15:32 IST, validates day's 1m bars (grid alignment, OHLC sanity, no gaps, volume, dedup), persists to DB, and commits `session_finalized` row.
+     - `PostMarketScheduler` in learner decoupled from Redis: gates solely on `session_finalized` DB row.
+     - Added attempt/superseded semantics in `learner_runs` table (`run_date`, `attempt`, `is_superseded`). Weekday runs with 0 candles record outcome `error_missing_data` and alert, never `skipped_no_session`.
+     - Advisory idle sweep queries per symbol and per interval with minimum bar thresholds.
+  3. **Fee-Viability Gate Remodeling (2026-11-04 to 2026-11-05)**:
+     - Remodeled `check_fee_viability` using risk-capped cost model and shared sizing (`size_position`).
+     - Tick snapping, worst-case fill sizing (entry + 0.05% slippage, SL - 0.05% slippage), exact statutory Upstox fees.
+     - Persists all evaluations to `viability_observations` table (`obs_date`, `symbol`, `exchange`, `timeframe`, `atr_pct`, `branch`, `stop_pct`, `qty`, `notional`, `fees`, `fee_R`, `viable`, `reject_reason`, `last_seen`, `eval_count`).
+     - Daily Discord viability summary reporting $N$ viable of $M$ scanned and best candidate.
+     - Streak freeze: `macros:freeze:data_feed` cleared after 2 consecutive healthy cycles (`macros:data_feed:healthy_streak`). Permanent kill-switches never auto-clear.
+  4. **Crypto Provenance & Isolation (2026-11-04)**:
+     - Removed all synthetic candle generation outside `MACROS_ENV=dev`.
+     - True provenance tagging (`upstox_live`, `coindcx`, `coindcx_dev_sim`, `synthetic`). Never label fallback data as `coindcx`.
+     - USD/INR conversion rate guard: refuses crypto symbols when `USDINR_RATE` is not set; `CRYPTO_ENABLED=false` until configured.
+     - Purged contaminated crypto Redis keys (`candles:*:*`) on engine startup. Dev generators use CRC32-seeded `numpy.random.default_rng`.
 
 ## Decisions made
-- 2026-10-29 Self-tuning learner runs post-market only (15:30 IST daily) inside `macros-core` until container shutdown; never during active market hours.
+- 2026-11-06 Kronos ML signal runs per-symbol, bounded by `KRONOS_SCORE_INFLUENCE_CAP` (0.15), applied post-LLM enrichment without mutating original Proposal trade parameters.
+- 2026-11-05 Session finalizer writes `session_finalized(date, symbols_ok, symbols_failed)` row; `PostMarketScheduler` in `macros-learner` waits only on this marker and never reads Redis or writes market data.
+- 2026-11-05 Raw 1-minute completed bars are persisted to PostgreSQL with per-symbol high-water marks; 5m/15m are derived via resampling.
+- 2026-11-05 Fee-viability pre-screen gate uses shared worst-case fill sizing and persists all evaluations to `viability_observations`.
+- 2026-11-04 `CRYPTO_ENABLED=false` enforced until `USDINR_RATE` is configured; crypto symbols refused when rate is missing. Synthetic data strictly forbidden in paper/live environments.
+- 2026-10-29 Self-tuning learner runs post-market only (15:30/15:45 IST daily) inside `macros-core`/`macros-learner` until container shutdown; never during active market hours.
 - 2026-10-29 Full funnel proposals (both selected and unselected shadow proposals) are logged to `predictions` to prevent survivorship and selection bias.
 - 2026-10-29 State persistence guaranteed across restarts via PostgreSQL (`params_versions`, `learner_parameters`, `learner_history`, `learner_runs`).
 - 2026-10-22 Name Macros; from-scratch rewrite of Kronos; paper only in v1
