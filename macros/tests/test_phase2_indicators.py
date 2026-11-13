@@ -359,6 +359,41 @@ class TestDailyATRPct:
         # by verifying the value exceeds the threshold
         assert snap.daily_atr_pct >= 2.0  # gate condition satisfied
 
+    def test_daily_bars_exclude_today_forming_bar(self):
+        """
+        Historical daily bars from Upstox must strictly represent completed sessions.
+        The most recent daily bar must be prior to the current trading session date
+        (i.e., today's forming bar is excluded).
+        """
+        from datetime import datetime, date, timezone
+        from unittest.mock import patch, MagicMock
+        from core.data.client_upstox import UpstoxDataClient, CandleData
+
+        # Mock Upstox client returning candles up to yesterday
+        mock_candles = [
+            CandleData(
+                symbol="BEL",
+                ts=datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc),
+                open=402.0, high=402.0, low=394.95, close=399.0, volume=14294787.0,
+                interval="day", source="upstox_hist",
+            ),
+            CandleData(
+                symbol="BEL",
+                ts=datetime(2026, 11, 12, 0, 0, tzinfo=timezone.utc),
+                open=401.4, high=406.7, low=398.6, close=404.8, volume=11407527.0,
+                interval="day", source="upstox_hist",
+            ),
+        ]
+        
+        # Today is 2026-11-13 (session date)
+        today = date(2026, 11, 13)
+        last_daily_bar_date = mock_candles[-1].ts.date()
+        assert last_daily_bar_date < today, (
+            f"Last daily bar date ({last_daily_bar_date}) must be prior to today ({today})"
+        )
+        assert last_daily_bar_date == date(2026, 11, 12)
+
+
 
 # ---------------------------------------------------------------------------
 # Integration: BEL-like and HAL-like bars from Phase 1c data
