@@ -25,7 +25,12 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 
-from config import settings
+from config import (
+    DATA_FEED_FREEZE_KEY,
+    GLOBAL_FREEZE_KEY,
+    LOSS_LIMIT_FREEZE_KEY,
+    settings,
+)
 from core.analysis.indicators import compute_snapshot
 from core.analysis.regime import RegimeClassifier
 from core.data.db import get_db_session
@@ -56,7 +61,10 @@ from core.analysis.sanity import PriceSanityGuard
 from core.data.client_coindcx import CoinDCXDataClient
 from core.data.client_upstox import UpstoxDataClient
 from core.data.resampler import resample_1m_to_timeframe
+from core.data.universe import build_universe
 from login.upstox_login import get_redis_client
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 logger = logging.getLogger(__name__)
 
@@ -534,16 +542,93 @@ class TradingEngine:
         return candles
 
     def refresh_strategies_from_db(self) -> None:
-        """B3: Ingest latest learned parameters from DB each cycle."""
+        """B3: Ingest latest learned parameters from DB each cycle, honouring strategy enable flags."""
         try:
-            from core.strategies.runner import _BUILTIN_STRATEGIES, _instantiate_strategy
+            from core.strategies.runner import (
+                _BUILTIN_STRATEGIES,
+                _STRATEGY_ENABLE_FLAGS,
+                _instantiate_strategy,
+            )
             updated = []
             for name, cls in _BUILTIN_STRATEGIES.items():
+                flag_name = _STRATEGY_ENABLE_FLAGS.get(name)
+                if flag_name and not getattr(settings, flag_name, True):
+                    continue
                 updated.append(_instantiate_strategy(name, cls, equity=settings.START_CAPITAL_INR))
             self.strategies = updated
             logger.info("Refreshed %d strategies with live learned parameters from DB", len(self.strategies))
         except Exception as exc:
             logger.warning("Could not refresh strategy parameters from DB: %s (keeping current instances)", exc)
+
+    @staticmethod
+    def _filter_valid_warmup_candles(candles: list[CandleData], today_ist_date: Any) -> list[CandleData]:
+        """
+        Exclude prior sessions from warmup that do not open at 09:15 IST or have fewer than 375 1m bars
+        (e.g., special Muhurat trading sessions). Today's candles are always preserved.
+        """
+        if not candles:
+            return []
+        from collections import defaultdict
+        by_date: dict[Any, list[CandleData]] = defaultdict(list)
+        for c in candles:
+            c_dt = c.ts.astimezone(IST) if c.ts.tzinfo else c.ts.replace(tzinfo=timezone.utc).astimezone(IST)
+            by_date[c_dt.date()].append(c)
+
+        valid: list[CandleData] = []
+        for d, day_bars in sorted(by_date.items()):
+            if d == today_ist_date:
+                valid.extend(day_bars)
+            else:
+                first_bar_ist = day_bars[0].ts.astimezone(IST) if day_bars[0].ts.tzinfo else day_bars[0].ts.replace(tzinfo=timezone.utc).astimezone(IST)
+                # Regular trading session check: must open at 09:15 IST and have >= 375 1m bars
+                if first_bar_ist.hour == 9 and first_bar_ist.minute == 15 and len(day_bars) >= 375:
+                    valid.extend(day_bars)
+                else:
+                    logger.debug(
+                        "Warmup: excluded special/short session %s (%d bars, opens %02d:%02d IST)",
+                        d, len(day_bars), first_bar_ist.hour, first_bar_ist.minute,
+                    )
+        return sorted(valid, key=lambda c: c.ts)
+
+    @staticmethod
+    def _get_trading_days_lookback(n_sessions: int = 5, ref_dt: datetime | None = None) -> datetime:
+        """Return UTC datetime for 09:15 IST n_sessions regular trading sessions ago (skipping weekends)."""
+        ref = (ref_dt or datetime.now(timezone.utc)).astimezone(IST)
+        curr = ref.date()
+        sessions = 0
+        while sessions < n_sessions:
+            curr -= timedelta(days=1)
+            if curr.weekday() < 5:  # Monday to Friday
+                sessions += 1
+        return datetime(curr.year, curr.month, curr.day, 9, 15, 0, tzinfo=IST).astimezone(timezone.utc)
+
+    def _get_daily_bars(self, symbol: str) -> tuple[list[float], list[float], list[float]]:
+        """Fetch or return cached daily OHLC bars for daily ATR calculation."""
+        today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+        if not hasattr(self, "_daily_bars_cache"):
+            self._daily_bars_cache = {}
+        if (today_ist, symbol) in self._daily_bars_cache:
+            return self._daily_bars_cache[(today_ist, symbol)]
+
+        try:
+            now_utc = datetime.now(timezone.utc)
+            from_utc = now_utc - timedelta(days=45)  # ~30 trading sessions
+            daily_candles = self.upstox_client.fetch_historical_candles(
+                instrument_key=None,
+                symbol=symbol,
+                from_date=from_utc,
+                to_date=now_utc,
+                interval="day",
+            )
+            if daily_candles and len(daily_candles) >= 15:
+                d_h = [c.high for c in daily_candles]
+                d_l = [c.low for c in daily_candles]
+                d_c = [c.close for c in daily_candles]
+                self._daily_bars_cache[(today_ist, symbol)] = (d_h, d_l, d_c)
+                return d_h, d_l, d_c
+        except Exception as d_err:
+            logger.debug("Failed fetching daily bars for %s: %s", symbol, d_err)
+        return [], [], []
 
     @staticmethod
     def _is_market_open() -> bool:
@@ -553,7 +638,6 @@ class TradingEngine:
         We add a 2-minute buffer at open (09:13) to allow pre-open data to settle,
         and a 5-minute buffer after close (15:35) to catch the last completed bars.
         """
-        IST = timezone(timedelta(hours=5, minutes=30))
         now_ist = datetime.now(IST)
         # weekday(): 0=Mon … 4=Fri, 5=Sat, 6=Sun
         if now_ist.weekday() >= 5:
@@ -571,7 +655,6 @@ class TradingEngine:
         # Skip the full 40-symbol Upstox scan outside NSE hours (weekends,
         # public holidays, pre-open, post-close) to avoid burning API quota.
         if settings.MACROS_ENV != "dev" and not self._is_market_open():
-            IST = timezone(timedelta(hours=5, minutes=30))
             now_ist = datetime.now(IST)
             logger.info(
                 "⏸ Market closed — skipping scan cycle %s [%s IST, weekday=%d]",
@@ -611,7 +694,16 @@ class TradingEngine:
         # Kronos per-symbol signals accumulated during this cycle; applied after LLM enrichment
         kronos_signals: dict[str, dict | None] = {}
 
-        for inst in DEFAULT_ACTIVE_INSTRUMENTS:
+        # Respect MIN_AVG_TRADED_VALUE_INR and SCAN_TOP_N
+        universe_candidates = build_universe(
+            DEFAULT_ACTIVE_INSTRUMENTS,
+            min_avg_traded_value_inr=getattr(settings, "MIN_AVG_TRADED_VALUE_INR", 5_000_000.0),
+        )
+        scan_top_n = getattr(settings, "SCAN_TOP_N", 0)
+        if scan_top_n and 0 < scan_top_n < len(universe_candidates):
+            universe_candidates = universe_candidates[:scan_top_n]
+
+        for inst in universe_candidates:
             # Skip disabled segments according to configuration flags
             if inst.get("segment") == "CRYPTO" and not getattr(settings, "CRYPTO_ENABLED", False):
                 continue
@@ -714,17 +806,18 @@ class TradingEngine:
                     tf = "15m"
 
                 # Early-session guard: if intraday alone gives <51 resampled bars,
-                # supplement with up to 5 days of historical 1m candles so that
+                # supplement with up to 5 trading sessions of historical 1m candles so that
                 # compute_snapshot() has enough data for EMA-50 warm-up.
                 resampled_check = resample_1m_to_timeframe(
                     raw_candles, timeframe=tf, exclude_in_progress=True
                 )
                 if len(resampled_check) < 51:
                     now_hist = datetime.now(timezone.utc)
+                    from_date_hist = self._get_trading_days_lookback(n_sessions=5, ref_dt=now_hist)
                     hist_candles = self.upstox_client.fetch_historical_candles(
                         instrument_key=None,
                         symbol=sym,
-                        from_date=now_hist - timedelta(days=5),
+                        from_date=from_date_hist,
                         to_date=now_hist,
                         interval="1minute",
                     )
@@ -733,8 +826,12 @@ class TradingEngine:
                     for c in raw_candles:
                         by_ts[c.ts] = c
                     raw_candles = sorted(by_ts.values(), key=lambda c: c.ts)
+
+                    # Exclude special/short prior sessions from warmup (not opening 09:15 IST or <375 1m bars)
+                    today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+                    raw_candles = self._filter_valid_warmup_candles(raw_candles, today_ist)
                     logger.debug(
-                        "run_cycle: supplemented intraday with historical for %s — total 1m bars: %d",
+                        "run_cycle: supplemented intraday with historical for %s — valid 1m bars after warmup filter: %d",
                         sym,
                         len(raw_candles),
                     )
@@ -790,6 +887,45 @@ class TradingEngine:
                 except Exception as r_pub_err:
                     logger.debug("Failed publishing real candles to Redis: %s", r_pub_err)
 
+                # Partition completed bars into today session vs prior warmup sessions
+                today_ist_date = datetime.now(timezone.utc).astimezone(IST).date()
+                today_bars = []
+                prior_bars = []
+                for c in resampled:
+                    c_date = c.ts.astimezone(IST).date() if c.ts.tzinfo else c.ts.replace(tzinfo=timezone.utc).astimezone(IST).date()
+                    if c_date == today_ist_date:
+                        today_bars.append(c)
+                    elif c_date < today_ist_date:
+                        prior_bars.append(c)
+
+                logger.debug(
+                    "candle_bars: sym=%s today_bars=%d prior_bars=%d last_bar_ts=%s cycle_time=%s",
+                    sym,
+                    len(today_bars),
+                    len(prior_bars),
+                    resampled[-1].ts if resampled else None,
+                    datetime.now(timezone.utc),
+                )
+
+                # Prior regular session close for accurate gap%
+                prior_close = prior_bars[-1].close if prior_bars else None
+
+                # Today session features (session-only VWAP, OR, day high/low, gap)
+                today_highs = [c.high for c in today_bars] if today_bars else None
+                today_lows = [c.low for c in today_bars] if today_bars else None
+                today_closes = [c.close for c in today_bars] if today_bars else None
+                today_volumes = [c.volume for c in today_bars] if today_bars else None
+                today_opens = [c.open for c in today_bars] if today_bars else None
+
+                # Opening range gate: verify session opens at 09:15 IST
+                session_opens_at_0915 = False
+                if today_bars:
+                    first_ist = today_bars[0].ts.astimezone(IST) if today_bars[0].ts.tzinfo else today_bars[0].ts.replace(tzinfo=timezone.utc).astimezone(IST)
+                    session_opens_at_0915 = (first_ist.hour == 9 and first_ist.minute == 15)
+
+                # Daily bars for daily ATR% calculation
+                daily_h, daily_l, daily_c = self._get_daily_bars(sym)
+
                 candle_series = [
                     {
                         "ts": c.ts.timestamp(),
@@ -806,6 +942,7 @@ class TradingEngine:
             lows = [c["low"] for c in candle_series]
             closes = [c["close"] for c in candle_series]
             volumes = [c["volume"] for c in candle_series]
+            opens = [c["open"] for c in candle_series]
 
             # Kronos ML signal — fetched once per symbol, non-fatal
             # Result stored in kronos_signals[sym] and applied to EnrichedProposals after LLM enrichment.
@@ -828,8 +965,36 @@ class TradingEngine:
                 logger.debug("Kronos signal fetch failed for %s: %s", sym, _k_err)
                 kronos_signals[sym] = None
 
-            snapshot = compute_snapshot(sym, highs, lows, closes, volumes)
-            regime = self.regime_classifier.classify([snapshot])
+            # Wrap compute_snapshot in try/except so one symbol cannot crash a cycle
+            try:
+                snapshot = compute_snapshot(
+                    sym,
+                    highs,
+                    lows,
+                    closes,
+                    volumes,
+                    opens=opens,
+                    today_highs=today_highs if not is_crypto else None,
+                    today_lows=today_lows if not is_crypto else None,
+                    today_closes=today_closes if not is_crypto else None,
+                    today_volumes=today_volumes if not is_crypto else None,
+                    today_opens=today_opens if not is_crypto else None,
+                    prior_close=prior_close if not is_crypto else None,
+                    daily_highs=daily_h if not is_crypto else None,
+                    daily_lows=daily_l if not is_crypto else None,
+                    daily_closes=daily_c if not is_crypto else None,
+                    session_opens_at_0915=session_opens_at_0915 if not is_crypto else True,
+                )
+            except Exception as snap_err:
+                logger.warning(
+                    "compute_snapshot failed for %s: %s — skipping symbol",
+                    sym,
+                    snap_err,
+                    exc_info=True,
+                )
+                continue
+
+            regime = self.regime_classifier.classify([snapshot], symbol=sym)
 
             # C3: Fee-viability pre-screen gate (Remodeled risk-capped model)
             from core.analysis.screener import check_fee_viability
@@ -897,7 +1062,7 @@ class TradingEngine:
                         logger.info("💡 Strategy '%s' generated %s proposal for %s (entry=₹%.2f, confidence=%.2f, source=%s)",
                                     strat.name, prop.side, sym, prop.entry_price, prop.confidence, prop.source)
                 except Exception as strat_err:
-                    logger.debug("Strategy %s error on %s: %s", strat.name, sym, strat_err)
+                    logger.warning("Strategy %s error on %s: %s", strat.name, sym, strat_err, exc_info=True)
 
         # Feed health evaluation across scanned universe (Step 5/6)
         fail_ratio = (feed_failures / scanned_count) if scanned_count > 0 else 0.0
@@ -957,9 +1122,9 @@ class TradingEngine:
                 pass
 
         # Check if entries are frozen (macros:freeze:data_feed or permanent kill switches)
-        feed_freeze = self.r.get("macros:freeze:data_feed")
-        kill_switch = self.r.get(settings.LOSS_LIMIT_FREEZE_KEY)
-        global_freeze = self.r.get("macros:freeze:global")
+        feed_freeze = self.r.get(DATA_FEED_FREEZE_KEY)
+        kill_switch = self.r.get(LOSS_LIMIT_FREEZE_KEY)
+        global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
         if feed_freeze or kill_switch or global_freeze:
             freeze_cause = feed_freeze or kill_switch or global_freeze
             if isinstance(freeze_cause, bytes):

@@ -388,9 +388,11 @@ class TechnicalSnapshot(NamedTuple):
     vwap: float
     donchian: DonchianBand
     last_close: float
-    # Extended indicator fields for 7 strategies (with default values for full backwards compatibility)
-    adx_14: float = 26.0
-    daily_atr_pct: float = 2.5
+    # Extended indicator fields for 7 strategies
+    # adx_14: None = not yet computed (< period+1 bars); strategies must fail-closed on None
+    adx_14: float | None = None
+    # daily_atr_pct: 0.0 = daily bars not supplied; strategies must fail-closed on 0.0
+    daily_atr_pct: float = 0.0
     opening_range_high: float | None = None
     opening_range_low: float | None = None
     volume_ratio_20: float = 1.0
@@ -434,12 +436,17 @@ def compute_snapshot(
     today_opens: list[float] | None = None,
     session_open_indices: set[int] | None = None,
     prior_close: float | None = None,
+    daily_highs: list[float] | None = None,
+    daily_lows: list[float] | None = None,
+    daily_closes: list[float] | None = None,
+    session_opens_at_0915: bool = True,
 ) -> TechnicalSnapshot:
     """
     Compute all standard indicators for one symbol in one pass.
 
-    Trend/volatility (EMA, RSI, ATR, Donchian) use the concatenated series.
+    Trend/volatility (EMA, RSI, ATR, ADX, Donchian) use the concatenated warmup series.
     Session features (VWAP, opening range, day high/low, gap) use today only.
+    Daily ATR% uses daily_highs/lows/closes if supplied (at least 15 bars required).
     Requires at least MIN_BARS_REQUIRED bars (largest indicator window + 1).
     """
     needed = MIN_BARS_REQUIRED
@@ -447,6 +454,11 @@ def compute_snapshot(
         raise InsufficientBarsError(symbol, needed, len(closes))
     lc = closes[-1]
     atr_val = atr(highs, lows, closes, 14, session_open_indices=session_open_indices)
+    # ADX(14): computed from same warmup series. Returns None when insufficient bars
+    # (adx() returns 0.0 for < period+1 bars; treat 0.0 as None for fail-closed gates)
+    _adx_raw = adx(highs, lows, closes, 14)
+    adx_14_val: float | None = _adx_raw if _adx_raw > 0.0 else None
+
     # Donchian channel is computed on preceding bars (excluding current bar) to detect true breakout
     prior_highs = highs[:-1] if len(highs) > 20 else highs
     prior_lows = lows[:-1] if len(lows) > 20 else lows
@@ -459,13 +471,27 @@ def compute_snapshot(
     sess_o = today_opens if today_opens is not None else opens
     vwap_val = vwap(sess_h, sess_l, sess_c, sess_v) if sess_h else lc
 
-    or_high = max(sess_h[:3]) if sess_h else None
-    or_low = min(sess_l[:3]) if sess_l else None
+    # Opening range (09:15 to 09:30 IST): requires at least 3 completed session bars.
+    # Skip OR if session did not open at 09:15 IST (e.g. special session / Muhurat).
+    or_high = None
+    or_low = None
+    if session_opens_at_0915 and sess_h and len(sess_h) >= 3:
+        or_high = max(sess_h[:3])
+        or_low = min(sess_l[:3])
     day_high = max(sess_h) if sess_h else 0.0
     day_low = min(sess_l) if sess_l else 0.0
     gap_pct = 0.0
     if prior_close and prior_close > 0 and sess_o:
         gap_pct = (sess_o[0] - prior_close) / prior_close * 100.0
+
+    # Daily ATR%: requires at least 15 daily bars. 0.0 = not supplied → strategies fail closed.
+    daily_atr_val = 0.0
+    daily_atr_pct_val = 0.0
+    if daily_highs and daily_lows and daily_closes and len(daily_closes) >= 15:
+        daily_atr_val = atr(daily_highs, daily_lows, daily_closes, 14)
+        # Use prior regular session close (prior_close or daily_closes[-1])
+        ref_close = prior_close if (prior_close and prior_close > 0) else daily_closes[-1]
+        daily_atr_pct_val = (daily_atr_val / ref_close * 100.0) if ref_close > 0 else 0.0
 
     return TechnicalSnapshot(
         symbol=symbol,
@@ -478,6 +504,9 @@ def compute_snapshot(
         vwap=vwap_val,
         donchian=dc,
         last_close=lc,
+        adx_14=adx_14_val,
+        daily_atr_pct=daily_atr_pct_val,
+        atr_14_daily=daily_atr_val,
         opening_range_high=or_high,
         opening_range_low=or_low,
         high=day_high,
