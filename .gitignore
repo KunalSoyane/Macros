@@ -13,3 +13,6 @@ venv/
 .coverage
 .coverage.*
 *.log
+
+brain/
+graphify-out/

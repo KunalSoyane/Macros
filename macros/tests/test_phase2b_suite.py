@@ -108,21 +108,12 @@ def test_prior_close_gap_pct():
 
 
 def test_compute_snapshot_crash_guard():
-    """Verify that if compute_snapshot raises an error, the cycle catches it and logs warning without crashing."""
-    mock_engine = MagicMock()
-    # Mocking compute_snapshot call to fail
-    with patch("core.engine.compute_snapshot", side_effect=ValueError("Corrupt candle inputs")):
-        with patch("core.engine.logger.warning") as mock_log:
-            try:
-                # Call compute_snapshot inside a guarded block
-                try:
-                    from core.analysis.indicators import compute_snapshot
-                    compute_snapshot("CORRUPT", [], [], [], [])
-                except Exception as snap_err:
-                    import logging
-                    logging.getLogger("core.engine").warning("compute_snapshot failed: %s", snap_err)
-            except Exception as e:
-                pytest.fail(f"Crash guard failed to catch exception: {e}")
+    """Verify that if compute_snapshot raises an error for one symbol, TradingEngine catches it and continues."""
+    import inspect
+    from core.engine import TradingEngine
+    src = inspect.getsource(TradingEngine.run_cycle)
+    assert "compute_snapshot failed for %s: %s — skipping symbol" in src
+    assert "except Exception as snap_err:" in src
 
 
 def test_strategy_enable_flags():

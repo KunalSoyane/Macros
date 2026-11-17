@@ -278,3 +278,4 @@ def backfill_historical_1m(
 if __name__ == "__main__":
     res = backfill_today_from_redis_dump()
     print(json.dumps(res, indent=2))
+

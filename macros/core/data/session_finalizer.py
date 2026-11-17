@@ -234,3 +234,4 @@ class SessionFinalizer:
             "symbols_ok": symbols_ok,
             "symbols_failed": symbols_failed,
         }
+

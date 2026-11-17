@@ -113,19 +113,19 @@ class MeanReversionStrategy(BaseStrategy):
         if regime.regime_label not in _ALLOWED_REGIMES:
             return None
 
-        # Detect whether caller is using new z-score/rsi_2 API or legacy v1 test snapshot
+        # Detect whether caller is using z-score/rsi_2 API (v2) or legacy band API (v1)
         is_v2_call = (
             getattr(snapshot, "z_score_20", 0.0) != 0.0
             or getattr(snapshot, "rsi_2", 50.0) != 50.0
             or getattr(snapshot, "sma_20", 0.0) != 0.0
         )
-        adx_val = getattr(snapshot, "adx_14", 0.0)
-        if is_v2_call:
-            if adx_val >= self.adx_max:
-                return None
-        else:
-            if adx_val != 26.0 and adx_val >= self.adx_max:
-                return None
+
+        adx_val = snapshot.adx_14
+        # Fail closed: if ADX not computed, skip (no longer use the 26.0 bypass)
+        if adx_val is None:
+            return None
+        if adx_val >= self.adx_max:
+            return None
 
         price = snapshot.last_close
         atr_val = snapshot.atr_14

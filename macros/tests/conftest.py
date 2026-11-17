@@ -52,6 +52,9 @@ def minimal_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DASHBOARD_PASSWORD_HASH": "$argon2id$v=19$m=65536,t=3,p=4$test",
         "SESSION_SECRET": "super_secret_session_key_for_tests_32chars",
         "RISK_SIGNING_KEY": "a" * 64,  # 256-bit hex
+        "INTRADAY_ENABLED": "true",
+        "MULTIDAY_ENABLED": "false",
+        "CRYPTO_ENABLED": "false",
     }
     for key, value in env_vars.items():
         monkeypatch.setenv(key, value)

@@ -47,6 +47,7 @@ async def main() -> None:
     from core.learner.scheduler import IST, is_market_open
 
     while True:
+        cycle_start = asyncio.get_running_loop().time()
         now_ist = datetime.now(IST)
         market_open = is_market_open(now_ist)
 
@@ -59,23 +60,28 @@ async def main() -> None:
             if is_cycle_running:
                 logger.warning('"Previous cycle still running — skipping this 5m cycle tick (P6)"')
             else:
+                cycle_budget = float(getattr(settings, "CYCLE_SECONDS", 300.0))
                 try:
                     is_cycle_running = True
-                    # Run sync engine cycle in worker thread with timeout budget 240s
+                    # Run sync engine cycle in worker thread with timeout budget matching cycle interval
                     summary = await asyncio.wait_for(
                         asyncio.to_thread(engine.run_cycle),
-                        timeout=240.0,
+                        timeout=cycle_budget,
                     )
                     logger.info('"Cycle completed successfully: %s"', summary)
                 except TimeoutError:
                     logger.error(
-                        '"Decision cycle timed out (exceeded 240s budget) — skipped remainder."'
+                        '"Decision cycle timed out (exceeded %ds budget) — skipped remainder."',
+                        int(cycle_budget),
                     )
                 except Exception as exc:
                     logger.error('"Decision cycle failed with error: %s"', exc, exc_info=True)
                 finally:
                     is_cycle_running = False
-        await asyncio.sleep(cycle_interval)
+
+        elapsed = asyncio.get_running_loop().time() - cycle_start
+        sleep_secs = max(5.0, cycle_interval - elapsed)
+        await asyncio.sleep(sleep_secs)
 
 
 if __name__ == "__main__":

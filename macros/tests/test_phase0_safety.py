@@ -226,3 +226,38 @@ def test_learner_refuses_commit_on_zero_strategy_weight_or_missing_rr():
 
             mock_commit.assert_not_called()
             assert res.get("status") == "UNCHANGED"
+
+
+def test_discord_alerter_supports_description_and_message_keyword():
+    """
+    DiscordAlerter.send_alert() must accept either description or message keyword
+    without raising TypeError, producing consistent embed payloads.
+    """
+    from core.alerts.discord import DiscordAlerter
+
+    alerter = DiscordAlerter(webhook_url="https://discord.com/api/webhooks/test/dummy")
+
+    with patch("httpx.Client.post") as mock_post:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 204
+        mock_resp.raise_for_status.return_value = None
+        mock_post.return_value = mock_resp
+
+        # Call with description
+        success1 = alerter.send_alert(title="Title 1", description="Body from description")
+        assert success1 is True
+        payload1 = mock_post.call_args[1]["json"]
+        assert payload1["embeds"][0]["description"] == "Body from description"
+
+        # Call with message keyword
+        success2 = alerter.send_alert(title="Title 2", message="Body from message")
+        assert success2 is True
+        payload2 = mock_post.call_args[1]["json"]
+        assert payload2["embeds"][0]["description"] == "Body from message"
+
+        # Call with both (description takes precedence)
+        success3 = alerter.send_alert(title="Title 3", description="Preferred", message="Ignored")
+        assert success3 is True
+        payload3 = mock_post.call_args[1]["json"]
+        assert payload3["embeds"][0]["description"] == "Preferred"
+

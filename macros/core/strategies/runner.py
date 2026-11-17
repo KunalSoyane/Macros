@@ -65,6 +65,8 @@ _STRATEGY_ENABLE_FLAGS: dict[str, str] = {
     "squeeze_breakout": "STRATEGY_SQUEEZE_BREAKOUT_ENABLED",
     "mean_reversion": "STRATEGY_MEAN_REVERSION_ENABLED",
     "donchian_breakout": "STRATEGY_DONCHIAN_BREAKOUT_ENABLED",
+    "momentum": "STRATEGY_MOMENTUM_ENABLED",
+    "breakout": "STRATEGY_BREAKOUT_ENABLED",
 }
 
 

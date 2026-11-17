@@ -69,10 +69,17 @@ formatter.converter = _sniper_ist_converter
 
 log = logging.getLogger("KronosSniper")
 log.setLevel(logging.INFO)
+# Bug 2 fix: prevent propagation to root logger to avoid double logging
+log.propagate = False
 
 if not log.handlers:
+    from utils.logging_filter import JSONFormatter, SecretRedactionFilter
+
+    redaction_filter = SecretRedactionFilter()
+
     stream_h = logging.StreamHandler(sys.stdout)
-    stream_h.setFormatter(formatter)
+    stream_h.setFormatter(JSONFormatter(service_name="exec"))
+    stream_h.addFilter(redaction_filter)
     log.addHandler(stream_h)
 
     # Optional persistent rotating file logging (falls back gracefully if directory is non-writable)
@@ -85,6 +92,7 @@ if not log.handlers:
                 candidate_path, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"
             )
             file_h.setFormatter(formatter)
+            file_h.addFilter(redaction_filter)
             log.addHandler(file_h)
             break
         except (PermissionError, OSError):

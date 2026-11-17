@@ -59,7 +59,9 @@ def test_bandit_persistence_and_hydration():
 
     # Now load state from that session
     hydrated = StrategyBandit.load_state(mock_session)
-    assert hydrated.arms["orb"].total_wins == 1
+    # update_pooled("orb",...) also calls update("orb",...) internally,
+    # so after update("orb") + update_pooled("orb") the global arm has 2 wins.
+    assert hydrated.arms["orb"].total_wins == 2
     key = ("orb", "BULLISH_TREND", "MED")
     assert key in hydrated.pooled_arms
     assert hydrated.pooled_arms[key].total_wins == 1

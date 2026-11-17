@@ -128,7 +128,7 @@ def notify_live_blocked_rate_limited(
         try:
             alerter.send_alert(
                 title="🚨 LIVE TRADING BLOCKED — FAIL-CLOSED SAFETY",
-                message=msg,
+                description=msg,
                 color=COLOR_RED,
             )
         except Exception as d_exc:
@@ -160,7 +160,7 @@ def get_broker(
                 if redis_client.set("macros:armed_startup_notice", "1", ex=86400, nx=True):
                     alerter.send_alert(
                         title="🟢 LIVE BROKER INITIALIZED",
-                        message="UpstoxLiveBroker initialized and armed with verified public IP and all safety checks.",
+                        description="UpstoxLiveBroker initialized and armed with verified public IP and all safety checks.",
                         color=COLOR_GREEN,
                     )
             except Exception:

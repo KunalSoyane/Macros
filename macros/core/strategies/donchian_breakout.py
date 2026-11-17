@@ -104,7 +104,9 @@ class DonchianBreakoutStrategy(BaseStrategy):
                 return None
 
         # 2. Regime gate: trend only (ADX(14) > 25.0)
-        adx_val = getattr(snapshot, "adx_14", 0.0)
+        adx_val = snapshot.adx_14
+        if adx_val is None:
+            return None  # fail closed
         if adx_val <= self.adx_min:
             return None
 
@@ -112,7 +114,9 @@ class DonchianBreakoutStrategy(BaseStrategy):
             return None
 
         # 3. Volatility filter: daily ATR% >= daily_atr_min_pct
-        daily_atr_pct = getattr(snapshot, "daily_atr_pct", snapshot.atr_pct)
+        daily_atr_pct = snapshot.daily_atr_pct
+        if daily_atr_pct == 0.0:
+            return None  # fail closed: daily bars not supplied
         if daily_atr_pct < self.daily_atr_min_pct:
             return None
 
@@ -135,6 +139,11 @@ class DonchianBreakoutStrategy(BaseStrategy):
         )
 
         # SHORT: close < 20-day low in BEARISH_TREND / RISK_OFF (CRYPTO ONLY)
+        # Rationale: In Indian cash equities (NSE), SEBI regulations strictly prohibit holding
+        # short delivery positions overnight (multiday). Shorting cash equity requires same-day
+        # squareoff (MIS). Because Donchian Breakout is a multiday swing strategy (max_hold_days=30),
+        # shorting cash equities would cause exchange auction / penalty. Multiday shorting is
+        # therefore intentionally restricted to crypto perpetuals / futures.
         short_condition = (
             is_crypto
             and low_20 > 0
@@ -221,7 +230,7 @@ class DonchianBreakoutStrategy(BaseStrategy):
                 "donchian_20_low": low_20,
                 "donchian_10_low": low_10,
                 "atr_14_daily": atr_val,
-                "adx_14": adx_val,
+                "adx_14": round(adx_val, 4) if adx_val is not None else None,
                 "max_hold_days": self.max_hold_days,
                 "cost_R": round(gate.cost_R, 4),
                 "expected_edge_R": round(gate.expected_edge_R, 4),

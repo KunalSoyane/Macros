@@ -209,3 +209,4 @@ Breakdown for 54 symbols:
   Headroom Remaining:             296.8334 s (98.9%)
 ```
 Full 54-symbol cycle finishes in 3.17s, comfortably within the 300s budget with >98.9% headroom.
+

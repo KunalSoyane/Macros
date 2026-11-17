@@ -319,3 +319,4 @@ class TestKronosEndToEnd:
         result = apply_kronos_signal(ep, kron_res)
         assert result.kronos_delta == 0.0
         assert result.adjusted_confidence == pytest.approx(0.70, abs=1e-9)
+

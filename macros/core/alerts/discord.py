@@ -46,14 +46,18 @@ class DiscordAlerter:
     def send_alert(
         self,
         title: str,
-        description: str,
+        description: str | None = None,
         color: int = COLOR_BLUE,
         fields: list[dict[str, Any]] | None = None,
+        *,
+        message: str | None = None,
     ) -> bool:
         """
         Send a formatted Discord embed alert.
+        Accepts either 'description' or 'message' for the embed body.
         Returns True if sent successfully, False otherwise (never raises).
         """
+        body = description if description is not None else (message or "")
         if not self.is_configured():
             logger.debug("Discord webhook not configured; skipping alert '%s'", title)
             return False
@@ -62,7 +66,7 @@ class DiscordAlerter:
             "embeds": [
                 {
                     "title": title,
-                    "description": description,
+                    "description": body,
                     "color": color,
                     "fields": fields or [],
                     "timestamp": datetime.now(UTC).isoformat(),

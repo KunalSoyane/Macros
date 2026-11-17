@@ -99,7 +99,9 @@ class VWAPPullbackStrategy(BaseStrategy):
                 return None
 
         # 2. Regime gate: trend only (ADX(14) > 25.0)
-        adx_val = getattr(snapshot, "adx_14", 0.0)
+        adx_val = snapshot.adx_14
+        if adx_val is None:
+            return None  # fail closed
         if adx_val <= self.adx_min:
             return None
 
@@ -107,7 +109,9 @@ class VWAPPullbackStrategy(BaseStrategy):
             return None
 
         # 3. Volatility filter: daily ATR% >= DAILY_ATR_MIN_PCT
-        daily_atr_pct = getattr(snapshot, "daily_atr_pct", snapshot.atr_pct)
+        daily_atr_pct = snapshot.daily_atr_pct
+        if daily_atr_pct == 0.0:
+            return None  # fail closed: daily bars not supplied
         if daily_atr_pct < self.daily_atr_min_pct:
             return None
 

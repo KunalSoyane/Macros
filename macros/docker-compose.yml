@@ -1,5 +1,5 @@
 # Profiles:
-#   core   — core trading engine, risk-guard, exec, dashboard
+#   core   — core trading engine, risk-guard, exec, dashboard, upstox-ip-cron
 #   login  — upstox headless login container (run on demand)
 #   kronos — optional ML signal (CPU/RAM heavy)
 
@@ -10,6 +10,7 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+  login_state:    # persists daily flag + token state across container restarts
   config_vol:
     driver: local
     driver_opts:
@@ -114,6 +115,8 @@ services:
         condition: service_healthy
       risk-guard:
         condition: service_healthy
+      upstox-token-refresh:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-m", "core.health"]
       interval: 30s
@@ -129,9 +132,11 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
+    env_file: .env
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -223,6 +228,8 @@ services:
         condition: service_healthy
       risk-guard:
         condition: service_healthy
+      upstox-token-refresh:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-m", "exec.health"]
       interval: 30s
@@ -290,6 +297,78 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+
+  # ── upstox-token-refresh (daily OAuth token, runs at startup + 08:30 IST) ───
+  upstox-token-refresh:
+    build:
+      context: .
+      dockerfile: login/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      DATABASE_URL: ${DATABASE_URL}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_MOBILE: ${UPSTOX_MOBILE}
+      UPSTOX_PIN: ${UPSTOX_PIN}
+      UPSTOX_TOTP_SECRET: ${UPSTOX_TOTP_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      LOGIN_STATE_DIR: /app/login_state   # points to named volume
+    volumes:
+      # Writable bind-mount so set_key() can persist the token back to host .env
+      - type: bind
+        source: ./.env
+        target: /app/.env
+      # Named volume so the daily flag file persists across container restarts
+      - login_state:/app/login_state
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "login.token_cron"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "login.token_cron", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12         # up to 3 min for Selenium login to finish
+      start_period: 10s
+
+  # ── upstox-ip-cron (weekly Monday auto IP updater) ───────────────────────────
+  upstox-ip-cron:
+    build:
+      context: .
+      dockerfile: login/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_MOBILE: ${UPSTOX_MOBILE}
+      UPSTOX_PIN: ${UPSTOX_PIN}
+      UPSTOX_TOTP_SECRET: ${UPSTOX_TOTP_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      DATABASE_URL: ${DATABASE_URL}
+      MACROS_ENV: ${MACROS_ENV:-paper}
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "login.ip_cron"]
 
   # ── kronos (optional ML signal) ──────────────────────────────────────────────
   kronos:

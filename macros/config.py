@@ -75,21 +75,25 @@ class Settings(BaseSettings):
         default=True,
         description="Enable Opening Range Breakout strategy.",
     )
+    ORB_MAX_ATR_MULT: float = Field(
+        default=3.0,
+        description="Max stop distance as multiple of 5m ATR for ORB proposals; rejects proposal beyond cap.",
+    )
     STRATEGY_VWAP_PULLBACK_ENABLED: bool = Field(
         default=True,
         description="Enable VWAP Pullback strategy.",
     )
     STRATEGY_GAP_AND_GO_ENABLED: bool = Field(
-        default=True,
-        description="Enable Gap and Go strategy.",
+        default=False,
+        description="Enable Gap and Go strategy (disabled: missing real-time volume inputs).",
     )
     STRATEGY_SECTOR_RS_ENABLED: bool = Field(
-        default=True,
-        description="Enable Sector Relative Strength strategy.",
+        default=False,
+        description="Enable Sector Relative Strength strategy (disabled: missing sector ETF inputs).",
     )
     STRATEGY_SQUEEZE_BREAKOUT_ENABLED: bool = Field(
-        default=True,
-        description="Enable Squeeze Breakout strategy.",
+        default=False,
+        description="Enable Squeeze Breakout strategy (disabled: missing Bollinger/Keltner squeeze inputs).",
     )
     STRATEGY_MEAN_REVERSION_ENABLED: bool = Field(
         default=True,
@@ -98,6 +102,14 @@ class Settings(BaseSettings):
     STRATEGY_DONCHIAN_BREAKOUT_ENABLED: bool = Field(
         default=True,
         description="Enable Donchian Breakout strategy.",
+    )
+    STRATEGY_MOMENTUM_ENABLED: bool = Field(
+        default=True,
+        description="Enable Momentum strategy.",
+    )
+    STRATEGY_BREAKOUT_ENABLED: bool = Field(
+        default=True,
+        description="Enable Breakout strategy.",
     )
 
     # ── Database ─────────────────────────────────────────────────────────────
@@ -127,6 +139,7 @@ class Settings(BaseSettings):
     UPSTOX_PIN: SecretStr = Field(default=SecretStr(""), description="Upstox login PIN.")
     UPSTOX_TOTP_SECRET: SecretStr = Field(default=SecretStr(""), description="TOTP seed (base32).")
     UPSTOX_WHITELISTED_IP: str = Field(default="0.0.0.0", description="Upstox-whitelisted static IP.")
+    UPSTOX_ACCESS_TOKEN: SecretStr | None = Field(default=None, description="Daily Upstox OAuth access token.")
 
     # ── CoinDCX ──────────────────────────────────────────────────────────────
     COINDCX_API_KEY: SecretStr = Field(default=SecretStr(""), description="CoinDCX API key.")
@@ -196,7 +209,7 @@ class Settings(BaseSettings):
         default="http://kronos:8001", description="Kronos prediction microservice URL."
     )
     KRONOS_SCORE_INFLUENCE_CAP: float = Field(
-        default=0.15,
+        default=0.20,
         description=(
             "Maximum confidence delta the Kronos ML signal can apply per proposal "
             "(±cap, independent of LLM_SCORE_INFLUENCE_CAP=0.20). "
@@ -220,6 +233,20 @@ class Settings(BaseSettings):
     EQUITY_FLOOR_INR: float = Field(
         default=8000.0,
         description="Freeze new entries when equity falls to this floor (80% of START_CAPITAL_INR: ₹8,000).",
+    )
+
+    # Freeze Redis keys
+    LOSS_LIMIT_FREEZE_KEY: str = Field(
+        default="macros:freeze:kill_switch",
+        description="Redis key indicating risk killswitch freeze.",
+    )
+    DATA_FEED_FREEZE_KEY: str = Field(
+        default="macros:freeze:data_feed",
+        description="Redis key indicating data feed freeze.",
+    )
+    GLOBAL_FREEZE_KEY: str = Field(
+        default="macros:freeze:global",
+        description="Redis key indicating global manual trading freeze.",
     )
 
     # Leverage and exposure
@@ -366,7 +393,7 @@ class Settings(BaseSettings):
             "confidence_threshold": (0.3, 0.9),
             "sizing_multiplier": (0.5, 2.0),
             "tp_multiplier": (1.0, 5.0),
-            "sl_multiplier": (0.5, 3.0),
+            "sl_multiplier": (0.5, 2.0),
             # Strategy parameter bounds
             "orb_range_bars": (1.0, 12.0),
             "orb_volume_mult": (1.0, 3.0),
@@ -424,6 +451,14 @@ class Settings(BaseSettings):
     ACTIVE_QUOTE_MAX_AGE_SEC: int = Field(
         default=60,
         description="Active market quote age limit in seconds (replacing legacy 600s in active checks).",
+    )
+    DATA_FEED_FAIL_RATIO: float = Field(
+        default=0.50,
+        description="Fraction of symbols with fetch failures that triggers a data-feed freeze (0–1).",
+    )
+    DATA_FEED_HEALTHY_CYCLES_TO_CLEAR: int = Field(
+        default=2,
+        description="Consecutive healthy cycles required to clear a data-feed freeze.",
     )
 
     # ── Validators ────────────────────────────────────────────────────────────
@@ -696,7 +731,7 @@ PARAM_CONSTRAINTS_PROPOSED: dict[str, str] = {
 }
 
 # ── Scheduler & Learner Tunables (Read-Only Defaults) ─────────────────────────
-LEARNER_RUN_TIME_IST: str = "15:45"
+LEARNER_RUN_TIME_IST: str = "15:35"
 SESSION_FINALIZER_TIME_IST: str = "15:32"
 MIN_SWEEP_BARS_PER_SYMBOL: int = 50
 UPSTOX_HIST_MAX_DAYS_PER_REQ: int = 30
@@ -713,11 +748,12 @@ WARMUP_SESSIONS: int = 3
 SESSION_BARS_5M: int = 75
 SESSION_BARS_15M: int = 25
 BACKFILL_INTERVAL: str = "1m"
-DATA_FEED_FAIL_RATIO: float = 0.50
-DATA_FEED_HEALTHY_CYCLES_TO_CLEAR: int = 2
-DATA_FEED_FREEZE_KEY: str = "macros:freeze:data_feed"
+DATA_FEED_FAIL_RATIO: float = settings.DATA_FEED_FAIL_RATIO
+DATA_FEED_HEALTHY_CYCLES_TO_CLEAR: int = settings.DATA_FEED_HEALTHY_CYCLES_TO_CLEAR
+DATA_FEED_FREEZE_KEY: str = settings.DATA_FEED_FREEZE_KEY
 DATA_FEED_HEALTHY_STREAK_KEY: str = "macros:data_feed:healthy_streak"
-LOSS_LIMIT_FREEZE_KEY: str = "macros:freeze:kill_switch"
+LOSS_LIMIT_FREEZE_KEY: str = settings.LOSS_LIMIT_FREEZE_KEY
+GLOBAL_FREEZE_KEY: str = settings.GLOBAL_FREEZE_KEY
 
 
 # Module-level read-only exports for convenience

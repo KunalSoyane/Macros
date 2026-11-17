@@ -293,11 +293,9 @@ def _record_ip_audit(action: str, slot: str, ip: str, status: str, reason: str =
 
 def run_standalone_ip_update(force: bool = False) -> None:
     """CLI / cron entrypoint to run IP update using Selenium."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format='{"ts": "%(asctime)s", "lvl": "%(levelname)s", "svc": "upstox-ip", "msg": "%(message)s"}',
-        stream=sys.stdout,
-    )
+    from utils.logging_filter import configure_logging_redaction
+
+    configure_logging_redaction(service_name="upstox-ip")
 
     should_run, reason = should_trigger_ip_check(force=force)
     if not should_run:
@@ -329,14 +327,25 @@ def run_standalone_ip_update(force: bool = False) -> None:
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--user-data-dir=/tmp/chrome-user-data")
     options.add_argument("--window-size=1920,1080")
 
+    import shutil
+    sys_driver = shutil.which("chromedriver") or ("/usr/bin/chromedriver" if os.path.exists("/usr/bin/chromedriver") else None)
+    sys_chrome = shutil.which("chromium") or shutil.which("chromium-browser") or ("/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None)
+
+    if sys_chrome:
+        options.binary_location = sys_chrome
+
     service = None
-    try:
-        from webdriver_manager.chrome import ChromeDriverManager
-        service = Service(ChromeDriverManager().install())
-    except Exception:
-        service = None
+    if sys_driver:
+        service = Service(executable_path=sys_driver)
+    else:
+        try:
+            from webdriver_manager.chrome import ChromeDriverManager
+            service = Service(ChromeDriverManager().install())
+        except Exception:
+            service = None
 
     driver = webdriver.Chrome(service=service, options=options) if service else webdriver.Chrome(options=options)
     try:
