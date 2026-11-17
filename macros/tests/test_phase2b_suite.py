@@ -107,13 +107,65 @@ def test_prior_close_gap_pct():
     assert pytest.approx(snap.gap_pct, abs=0.01) == 4.0
 
 
-def test_compute_snapshot_crash_guard():
-    """Verify that if compute_snapshot raises an error for one symbol, TradingEngine catches it and continues."""
-    import inspect
+def test_compute_snapshot_crash_guard(caplog):
+    """Behavioral crash-guard test:
+    When compute_snapshot raises for 1 of 3 symbols in engine.run_cycle,
+    the cycle catches it, logs a WARNING, and continues to process the other 2 symbols.
+    """
+    import logging
+    from unittest.mock import MagicMock, patch
+    from datetime import datetime, timezone, timedelta
     from core.engine import TradingEngine
-    src = inspect.getsource(TradingEngine.run_cycle)
-    assert "compute_snapshot failed for %s: %s — skipping symbol" in src
-    assert "except Exception as snap_err:" in src
+    from core.analysis.indicators import compute_snapshot as real_compute_snapshot
+    from core.data.validator import CandleData
+
+    syms = [
+        {"symbol": "SYM_A", "exchange": "NSE", "segment": "EQUITY", "sector": "TECH", "price": 100.0},
+        {"symbol": "SYM_B", "exchange": "NSE", "segment": "EQUITY", "sector": "TECH", "price": 100.0},
+        {"symbol": "SYM_C", "exchange": "NSE", "segment": "EQUITY", "sector": "TECH", "price": 100.0},
+    ]
+
+    IST = timezone(timedelta(hours=5, minutes=30))
+    def make_bars(sym):
+        bars = []
+        base_dt = datetime(2026, 11, 3, 9, 15, tzinfo=IST)
+        for i in range(300):
+            dt = base_dt + timedelta(minutes=i)
+            bars.append(CandleData(symbol=sym, ts=dt.astimezone(timezone.utc), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0))
+        return bars
+
+    processed = []
+
+    def fake_compute_snapshot(sym, *args, **kwargs):
+        if sym == "SYM_B":
+            raise ValueError("Corrupt candle inputs for SYM_B")
+        processed.append(sym)
+        return real_compute_snapshot(sym, *args, **kwargs)
+
+    fake_redis = MagicMock()
+    fake_redis.get.return_value = None
+
+    with caplog.at_level(logging.WARNING), \
+         patch("core.engine.TradingEngine._is_market_open", return_value=True), \
+         patch("core.engine.get_redis_client", return_value=fake_redis), \
+         patch("core.engine.DEFAULT_ACTIVE_INSTRUMENTS", syms), \
+         patch("core.engine.DiscordAlerter.send_alert"), \
+         patch("core.engine.TradingEngine.fetch_live_news", return_value=[]), \
+         patch("core.engine.TradingEngine.refresh_strategies_from_db"), \
+         patch("core.engine.TradingEngine._get_daily_bars", return_value=([105.0]*20, [95.0]*20, [100.0]*20)), \
+         patch("core.engine.compute_snapshot", side_effect=fake_compute_snapshot), \
+         patch("core.engine.get_db_session") as mock_db:
+        mock_db.return_value.__enter__.return_value.scalars.return_value.all.return_value = []
+        mock_db.return_value.__enter__.return_value.scalars.return_value.first.return_value = None
+        engine = TradingEngine()
+        engine.upstox_client.fetch_intraday_candles = MagicMock(side_effect=lambda *args, **kwargs: make_bars(kwargs.get("symbol") or args[0]))
+        res = engine.run_cycle()
+
+    assert res.get("status") not in {"SKIPPED", "MARKET_CLOSED"}
+    assert "SYM_A" in processed
+    assert "SYM_C" in processed
+    assert "SYM_B" not in processed
+    assert any("compute_snapshot failed for SYM_B" in rec.message for rec in caplog.records)
 
 
 def test_strategy_enable_flags():

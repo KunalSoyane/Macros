@@ -387,9 +387,15 @@ class PositionManager:
             log.error("Failed to query open positions from database: %s", exc)
             return
 
-        # Past 14:15 flat check
-        if now_ist.time() >= dt_time(14, 15) and not positions:
-            log.info("🕐 Past 14:15, flat. Idling until next session.")
+        # Past POSITION_IDLE_CUTOFF_IST flat check (Step 0.h, default 15:00 IST, replaces hardcoded 14:15)
+        cutoff_str = getattr(settings, "POSITION_IDLE_CUTOFF_IST", "15:00")
+        try:
+            ch, cm = [int(x) for x in cutoff_str.split(":")]
+            cutoff_time = dt_time(ch, cm)
+        except Exception:
+            cutoff_time = dt_time(15, 0)
+        if now_ist.time() >= cutoff_time and not positions:
+            log.info("🕐 Past %s, flat. Idling until next session.", cutoff_str)
             return
 
         if not positions:

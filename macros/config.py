@@ -217,6 +217,14 @@ class Settings(BaseSettings):
             "Read-only: never modified by the learner."
         ),
     )
+    KRONOS_CIRCUIT_FAILURE_THRESHOLD: int = Field(
+        default=3,
+        description="Consecutive Kronos HTTP failures before tripping circuit breaker.",
+    )
+    KRONOS_CIRCUIT_COOLDOWN_SEC: float = Field(
+        default=300.0,
+        description="Cooldown in seconds while Kronos circuit breaker is open (skipping HTTP calls).",
+    )
 
     # ─────────────────────────────────────────────────────────────────────────
     # HARD CAPS  (stated by owner or proposed; never modified by the learner)
@@ -287,6 +295,10 @@ class Settings(BaseSettings):
     )
     INTRADAY_SQUAREOFF_IST: str = Field(
         default="15:20", description="Intraday positions squared off at this time IST (stated)."
+    )
+    POSITION_IDLE_CUTOFF_IST: str = Field(
+        default="15:00",
+        description="IST time after which position manager idles when flat (replaces hardcoded 14:15).",
     )
 
     # Screener & Universe
@@ -588,6 +600,7 @@ SAFE_STARTUP_CONFIG_ALLOWLIST: tuple[str, ...] = (
     "SECTOR_REEVAL_MIN",
     "ENTRY_CUTOFF_IST",
     "INTRADAY_SQUAREOFF_IST",
+    "POSITION_IDLE_CUTOFF_IST",
     "SCAN_TOP_N",
     "UNIVERSE_SOURCE",
     "MIN_AVG_TRADED_VALUE_INR",

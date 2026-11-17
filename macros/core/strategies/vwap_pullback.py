@@ -84,41 +84,51 @@ class VWAPPullbackStrategy(BaseStrategy):
         Evaluate VWAP Pullback signal on symbol.
         Returns Proposal or None.
         """
+        self.last_reject = None
         is_crypto = is_crypto_symbol(symbol)
         product_profile = "crypto" if is_crypto else "equity_intraday"
 
         # 1. Trading mode gate
         if is_crypto:
             if settings is not None and not getattr(settings, "CRYPTO_ENABLED", False):
+                self.last_reject = "crypto_disabled"
                 return None
             if not is_crypto_fee_configured():
                 logger.warning("crypto_fees_unset: Skipping crypto proposal for %s", symbol)
+                self.last_reject = "crypto_fees_unset"
                 return None
         else:
             if settings is not None and not getattr(settings, "INTRADAY_ENABLED", True):
+                self.last_reject = "intraday_disabled"
                 return None
 
         # 2. Regime gate: trend only (ADX(14) > 25.0)
         adx_val = snapshot.adx_14
         if adx_val is None:
+            self.last_reject = "adx_none"
             return None  # fail closed
         if adx_val <= self.adx_min:
+            self.last_reject = "adx_below_min"
             return None
 
         if regime.regime_label not in _TREND_REGIMES:
+            self.last_reject = "regime_not_trend"
             return None
 
         # 3. Volatility filter: daily ATR% >= DAILY_ATR_MIN_PCT
         daily_atr_pct = snapshot.daily_atr_pct
         if daily_atr_pct == 0.0:
+            self.last_reject = "daily_atr_fail_closed"
             return None  # fail closed: daily bars not supplied
         if daily_atr_pct < self.daily_atr_min_pct:
+            self.last_reject = "daily_atr_below_min"
             return None
 
         price = snapshot.last_close
         vwap_val = snapshot.vwap
         atr_val = snapshot.atr_14
         if price <= 0 or vwap_val <= 0 or atr_val <= 0:
+            self.last_reject = "invalid_price_or_vwap"
             return None
 
         ema20 = getattr(snapshot, "ema_20", 0.0) or snapshot.ema_21
@@ -162,9 +172,11 @@ class VWAPPullbackStrategy(BaseStrategy):
             stop_dist = sl - entry_price
             tp = round(entry_price - self.rr_ratio * stop_dist, 2)
         else:
+            self.last_reject = "pullback_condition_unmet"
             return None
 
         if stop_dist <= 0:
+            self.last_reject = "invalid_stop_dist"
             return None
 
         # 5. Cost Gate & min_stop_pct check
@@ -177,10 +189,12 @@ class VWAPPullbackStrategy(BaseStrategy):
             )
         except Exception as exc:
             logger.warning("Cost gate check failed for %s: %s", symbol, exc)
+            self.last_reject = "cost_gate_error"
             return None
 
         stop_pct = stop_dist / entry_price
         if not gate.passed or stop_pct < gate.min_stop_pct:
+            self.last_reject = f"cost_gate_veto:{gate.reject_reason or 'cost_R'}"
             return None
 
         # 6. Sizing
@@ -197,6 +211,7 @@ class VWAPPullbackStrategy(BaseStrategy):
         )
 
         if sizing.requested_qty <= 0:
+            self.last_reject = "zero_qty_sizing"
             return None
 
         # 7. Confidence: proximity to VWAP + ADX strength [0.55, 0.90]

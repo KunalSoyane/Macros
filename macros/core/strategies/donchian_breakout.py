@@ -89,40 +89,50 @@ class DonchianBreakoutStrategy(BaseStrategy):
         Evaluate Donchian Breakout signal on symbol.
         Returns Proposal or None.
         """
+        self.last_reject = None
         is_crypto = is_crypto_symbol(symbol)
         product_profile = "crypto" if is_crypto else "equity_delivery"
 
         # 1. Trading mode gate
         if is_crypto:
             if settings is not None and not getattr(settings, "CRYPTO_ENABLED", False):
+                self.last_reject = "crypto_disabled"
                 return None
             if not is_crypto_fee_configured():
                 logger.warning("crypto_fees_unset: Skipping crypto proposal for %s", symbol)
+                self.last_reject = "crypto_fees_unset"
                 return None
         else:
             if settings is not None and not getattr(settings, "MULTIDAY_ENABLED", False):
+                self.last_reject = "multiday_disabled"
                 return None
 
         # 2. Regime gate: trend only (ADX(14) > 25.0)
         adx_val = snapshot.adx_14
         if adx_val is None:
+            self.last_reject = "adx_none"
             return None  # fail closed
         if adx_val <= self.adx_min:
+            self.last_reject = "adx_below_min"
             return None
 
         if regime.regime_label not in _TREND_REGIMES:
+            self.last_reject = "regime_not_trend"
             return None
 
         # 3. Volatility filter: daily ATR% >= daily_atr_min_pct
         daily_atr_pct = snapshot.daily_atr_pct
         if daily_atr_pct == 0.0:
+            self.last_reject = "daily_atr_fail_closed"
             return None  # fail closed: daily bars not supplied
         if daily_atr_pct < self.daily_atr_min_pct:
+            self.last_reject = "daily_atr_below_min"
             return None
 
         price = snapshot.last_close
         atr_val = getattr(snapshot, "atr_14_daily", 0.0) or snapshot.atr_14
         if price <= 0 or atr_val <= 0:
+            self.last_reject = "invalid_price_or_atr"
             return None
 
         # 4. 20-day high/low boundaries
@@ -170,9 +180,11 @@ class DonchianBreakoutStrategy(BaseStrategy):
             stop_dist = sl - entry_price
             tp = round(entry_price - self.rr_ratio * stop_dist, 2)
         else:
+            self.last_reject = "donchian_breakout_unmet"
             return None
 
         if stop_dist <= 0:
+            self.last_reject = "invalid_stop_dist"
             return None
 
         # 6. Sizing
@@ -190,6 +202,7 @@ class DonchianBreakoutStrategy(BaseStrategy):
         )
 
         if sizing.requested_qty <= 0:
+            self.last_reject = "zero_qty_sizing"
             return None
 
         # 7. Cost Gate & min_stop_pct check (evaluating with sized quantity for fixed fees like DP)
@@ -203,10 +216,12 @@ class DonchianBreakoutStrategy(BaseStrategy):
             )
         except Exception as exc:
             logger.warning("Cost gate check failed for %s: %s", symbol, exc)
+            self.last_reject = "cost_gate_error"
             return None
 
         stop_pct = stop_dist / entry_price
         if not gate.passed or stop_pct < gate.min_stop_pct:
+            self.last_reject = f"cost_gate_veto:{gate.reject_reason or 'cost_R'}"
             return None
 
         # 8. Confidence: breakout penetration + ADX strength [0.55, 0.90]

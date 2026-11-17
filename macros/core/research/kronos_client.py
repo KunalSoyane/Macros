@@ -10,6 +10,7 @@ SECURITY CONTROLS:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 import httpx
 
@@ -36,6 +37,35 @@ class KronosClient:
         self.timeout = timeout_seconds
         self._enabled = enabled
         self._local_predictor: KronosPredictor | None = None
+        self.failure_threshold: int = int(getattr(settings, "KRONOS_CIRCUIT_FAILURE_THRESHOLD", 3))
+        self.cooldown_seconds: float = float(getattr(settings, "KRONOS_CIRCUIT_COOLDOWN_SEC", 300.0))
+        self._consecutive_failures: int = 0
+        self._circuit_open_until: float = 0.0
+
+    @property
+    def is_healthy(self) -> bool:
+        """True if circuit breaker is closed and service has not repeatedly failed."""
+        return not self.is_circuit_open()
+
+    def is_circuit_open(self) -> bool:
+        """Check if circuit breaker is open (tripped)."""
+        return time.time() < self._circuit_open_until
+
+    def record_success(self) -> None:
+        """Reset failure counter on successful request."""
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    def record_failure(self) -> None:
+        """Increment failure counter and trip circuit breaker if threshold is reached."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self.failure_threshold:
+            self._circuit_open_until = time.time() + self.cooldown_seconds
+            logger.warning(
+                "Kronos circuit breaker OPENED after %d consecutive failures. Skipping HTTP calls for %.1f minutes.",
+                self._consecutive_failures,
+                self.cooldown_seconds / 60.0,
+            )
 
     @property
     def is_enabled(self) -> bool:
@@ -49,12 +79,18 @@ class KronosClient:
         Check health of Kronos service.
         Returns health dictionary or None if unreachable.
         """
+        if self.is_circuit_open():
+            return None
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.get(f"{self.service_url}/health")
                 if resp.status_code == 200:
+                    self.record_success()
                     return resp.json()
+                else:
+                    self.record_failure()
         except Exception as exc:
+            self.record_failure()
             logger.debug("Kronos service unreachable at %s: %s", self.service_url, exc)
         return None
 
@@ -69,10 +105,15 @@ class KronosClient:
         Retrieve prediction signal for candidate symbol.
 
         If disabled: returns None immediately.
+        If circuit open / unhealthy: skips HTTP call immediately (0 influence).
         If service is reachable: returns HTTP JSON response.
         If service is unreachable and fallback_in_process is True: generates signal in-process.
         """
         if not self.is_enabled:
+            return None
+
+        if self.is_circuit_open():
+            logger.debug("Kronos circuit breaker is OPEN; skipping HTTP prediction for %s", symbol)
             return None
 
         # 1. Try microservice HTTP call
@@ -86,8 +127,12 @@ class KronosClient:
                 }
                 resp = client.post(f"{self.service_url}/predict", json=payload)
                 if resp.status_code == 200:
+                    self.record_success()
                     return resp.json()
+                else:
+                    self.record_failure()
         except Exception as exc:
+            self.record_failure()
             logger.debug("Kronos HTTP predict failed (%s); evaluating fallback.", exc)
 
         # 2. In-process fallback if enabled

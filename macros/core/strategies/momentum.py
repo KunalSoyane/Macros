@@ -58,8 +58,10 @@ class MomentumStrategy(BaseStrategy):
         snapshot: TechnicalSnapshot,
         regime: RegimeSnapshot,
     ) -> Proposal | None:
+        self.last_reject = None
         price = snapshot.last_close
         if price <= 0 or snapshot.atr_14 <= 0:
+            self.last_reject = "invalid_price_or_atr"
             return None
 
         # ── BUY signal ────────────────────────────────────────────────────────
@@ -78,6 +80,7 @@ class MomentumStrategy(BaseStrategy):
         elif bearish_ema and below_vwap and rsi_ok_sell and bearish_regime:
             side = "SELL"
         else:
+            self.last_reject = "trend_or_rsi_unmet"
             return None
 
         # ── Confidence ────────────────────────────────────────────────────────
@@ -103,6 +106,7 @@ class MomentumStrategy(BaseStrategy):
             max_leverage=self.max_leverage,
         )
         if sizing.requested_qty == 0:
+            self.last_reject = "zero_qty_sizing"
             return None
 
         return Proposal(

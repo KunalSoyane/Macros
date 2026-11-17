@@ -10,15 +10,30 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+import zoneinfo
 
 import httpx
 
+try:
+    from login.upstox_login import get_redis_client
+except ImportError:
+    def get_redis_client():  # type: ignore
+        return None
+
 logger = logging.getLogger(__name__)
 
+IST = zoneinfo.ZoneInfo("Asia/Kolkata")
+
 INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
-CACHE_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "upstox_nse_eq.json"
+CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+CACHE_FILE = CACHE_DIR / "upstox_nse_eq.json"
+
+def get_daily_cache_key(d: date) -> str:
+    """Return the daily Redis cache key for NSE EQ instrument master."""
+    return f"macros:cache:instruments:NSE_EQ:{d.isoformat()}"
 
 # Known fallback map for test/offline environments.
 # Used when the remote Upstox instrument master download fails or doesn't
@@ -96,31 +111,74 @@ HARDCODED_ISIN_FALLBACK: dict[str, str] = {
 }
 
 _MAPPING_CACHE: dict[str, str] | None = None
+_MAPPING_CACHE_DATE: date | None = None
 
 
-def load_instrument_master(force_refresh: bool = False) -> dict[str, str]:
+def load_instrument_master(force_refresh: bool = False, target_date: date | None = None) -> dict[str, str]:
     """
     Load the symbol -> instrument_key mapping.
-    Tries: in-memory cache -> local JSON file -> remote assets.upstox.com -> hardcoded fallbacks.
+    Caches per IST day:
+      1. In-memory cache for today's IST date
+      2. Redis key macros:cache:instruments:NSE_EQ:YYYY-MM-DD (TTL 24h)
+      3. Local daily file data/upstox_nse_eq_YYYY-MM-DD.json
+      4. Remote assets.upstox.com download
+      5. Hardcoded fallbacks
     """
-    global _MAPPING_CACHE
-    if _MAPPING_CACHE is not None and not force_refresh:
+    global _MAPPING_CACHE, _MAPPING_CACHE_DATE
+    today_ist = target_date or datetime.now(timezone.utc).astimezone(IST).date()
+    cache_key = get_daily_cache_key(today_ist)
+    daily_cache_file = CACHE_DIR / f"upstox_nse_eq_{today_ist.isoformat()}.json"
+
+    if _MAPPING_CACHE is not None and not force_refresh and _MAPPING_CACHE_DATE == today_ist:
         return _MAPPING_CACHE
 
     mapping: dict[str, str] = {}
 
-    # 1. Try local cache file
-    if CACHE_FILE.exists() and not force_refresh:
+    # 1. Try Redis cache
+    try:
+        r = get_redis_client()
+        if r is not None:
+            cached_val = r.get(cache_key)
+            if cached_val:
+                if isinstance(cached_val, bytes):
+                    cached_val = cached_val.decode("utf-8")
+                mapping = json.loads(cached_val)
+                if mapping:
+                    _MAPPING_CACHE = mapping
+                    _MAPPING_CACHE_DATE = today_ist
+                    return _MAPPING_CACHE
+    except Exception as r_exc:
+        logger.debug("Redis instrument cache lookup error: %s", r_exc)
+
+    # 2. Try daily local cache file
+    if daily_cache_file.exists() and not force_refresh:
+        try:
+            with open(daily_cache_file, "r", encoding="utf-8") as f:
+                mapping = json.load(f)
+                if mapping:
+                    _MAPPING_CACHE = mapping
+                    _MAPPING_CACHE_DATE = today_ist
+                    try:
+                        r = get_redis_client()
+                        if r is not None:
+                            r.set(cache_key, json.dumps(mapping), ex=86400)
+                    except Exception:
+                        pass
+                    return _MAPPING_CACHE
+        except Exception as exc:
+            logger.warning("Could not read daily instrument cache %s: %s", daily_cache_file, exc)
+    elif CACHE_FILE.exists() and not force_refresh:
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 mapping = json.load(f)
                 if mapping:
                     _MAPPING_CACHE = mapping
+                    _MAPPING_CACHE_DATE = today_ist
                     return _MAPPING_CACHE
         except Exception as exc:
             logger.warning("Could not read local instrument cache %s: %s", CACHE_FILE, exc)
 
-    # 2. Try remote download if needed
+    # 3. Try remote download if needed
     try:
         logger.info("Downloading daily instrument master from %s", INSTRUMENTS_URL)
         resp = httpx.get(INSTRUMENTS_URL, timeout=15.0)
@@ -134,20 +192,32 @@ def load_instrument_master(force_refresh: bool = False) -> dict[str, str]:
                 ):
                     mapping[str(item["trading_symbol"]).upper()] = str(item["instrument_key"])
             if mapping:
-                CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 try:
+                    with open(daily_cache_file, "w", encoding="utf-8") as f:
+                        json.dump(mapping, f)
                     with open(CACHE_FILE, "w", encoding="utf-8") as f:
                         json.dump(mapping, f)
                 except Exception as w_exc:
                     logger.debug("Failed writing instrument cache file: %s", w_exc)
+
+                try:
+                    r = get_redis_client()
+                    if r is not None:
+                        r.set(cache_key, json.dumps(mapping), ex=86400)
+                except Exception as r_exc:
+                    logger.debug("Failed saving instrument cache to Redis: %s", r_exc)
+
                 _MAPPING_CACHE = mapping
+                _MAPPING_CACHE_DATE = today_ist
                 return _MAPPING_CACHE
     except Exception as exc:
         logger.debug("Remote instrument master download failed (offline or sandboxed): %s", exc)
 
-    # 3. Fallback to hardcoded mapping
+    # 4. Fallback to hardcoded mapping
     mapping = {**HARDCODED_ISIN_FALLBACK, **mapping}
     _MAPPING_CACHE = mapping
+    _MAPPING_CACHE_DATE = today_ist
     return _MAPPING_CACHE
 
 

@@ -19,7 +19,7 @@ import logging
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time as dt_time, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select, text
@@ -670,6 +670,32 @@ class TradingEngine:
                 "orders_approved": 0,
                 "duration_sec": round(time.time() - cycle_start, 3),
             }
+        # ── Entry cutoff guard (Step 0.h) ────────────────────────────────────
+        # Skip scanning candidates if past intraday entry cutoff (15:00 IST)
+        now_ist = datetime.now(IST)
+        cutoff_str = getattr(settings, "ENTRY_CUTOFF_IST", "15:00")
+        try:
+            ch, cm = [int(x) for x in cutoff_str.split(":")]
+            cutoff_time = dt_time(ch, cm)
+        except Exception:
+            cutoff_time = dt_time(15, 0)
+        if now_ist.time() >= cutoff_time:
+            logger.info(
+                "⏸ Past intraday entry cutoff %s IST [%s IST] — skipping symbol scan loop for cycle %s",
+                cutoff_str,
+                now_ist.strftime("%H:%M"),
+                cycle_id,
+            )
+            return {
+                "cycle_id": cycle_id,
+                "status": "PAST_ENTRY_CUTOFF",
+                "reason": f"Past intraday entry cutoff {cutoff_str} IST",
+                "proposals_generated": 0,
+                "proposals_enriched": 0,
+                "proposals_selected": 0,
+                "orders_approved": 0,
+                "duration_sec": round(time.time() - cycle_start, 3),
+            }
         # ─────────────────────────────────────────────────────────────────────
 
         logger.info("══════════════════════════════════════════════════════════════════════")
@@ -694,14 +720,19 @@ class TradingEngine:
         # Kronos per-symbol signals accumulated during this cycle; applied after LLM enrichment
         kronos_signals: dict[str, dict | None] = {}
 
-        # Respect MIN_AVG_TRADED_VALUE_INR and SCAN_TOP_N
-        universe_candidates = build_universe(
-            DEFAULT_ACTIVE_INSTRUMENTS,
-            min_avg_traded_value_inr=getattr(settings, "MIN_AVG_TRADED_VALUE_INR", 5_000_000.0),
-        )
-        scan_top_n = getattr(settings, "SCAN_TOP_N", 0)
-        if scan_top_n and 0 < scan_top_n < len(universe_candidates):
-            universe_candidates = universe_candidates[:scan_top_n]
+        # Step 0.g: Full 54-symbol universe scanned without arbitrary truncation
+        universe_candidates = build_universe(DEFAULT_ACTIVE_INSTRUMENTS)
+
+        # Phase 3 Item 1: Per-cycle per-strategy counters
+        strategy_stats: dict[str, dict[str, Any]] = {
+            strat.name: {
+                "evaluated": 0,
+                "proposals": 0,
+                "errors": 0,
+                "rejections": {},
+            }
+            for strat in self.strategies
+        }
 
         for inst in universe_candidates:
             # Skip disabled segments according to configuration flags
@@ -1039,6 +1070,11 @@ class TradingEngine:
 
             # Run strategies
             for strat in self.strategies:
+                stats = strategy_stats.setdefault(
+                    strat.name,
+                    {"evaluated": 0, "proposals": 0, "errors": 0, "rejections": {}},
+                )
+                stats["evaluated"] += 1
                 try:
                     if hasattr(strat, "set_volume_context") and len(volumes) >= 20:
                         recent_vol = volumes[-1]
@@ -1046,6 +1082,7 @@ class TradingEngine:
                         strat.set_volume_context(recent_vol, avg_vol)
                     prop = strat.generate(sym, snapshot, regime)
                     if prop is not None:
+                        stats["proposals"] += 1
                         prop.cycle_id = cycle_id
                         prop.sector = sector
                         prop.source = prop_source
@@ -1061,8 +1098,25 @@ class TradingEngine:
                         raw_proposals.append(prop)
                         logger.info("💡 Strategy '%s' generated %s proposal for %s (entry=₹%.2f, confidence=%.2f, source=%s)",
                                     strat.name, prop.side, sym, prop.entry_price, prop.confidence, prop.source)
+                    else:
+                        rej_reason = getattr(strat, "last_reject", None) or "no_signal"
+                        stats["rejections"][rej_reason] = stats["rejections"].get(rej_reason, 0) + 1
                 except Exception as strat_err:
+                    stats["errors"] += 1
                     logger.warning("Strategy %s error on %s: %s", strat.name, sym, strat_err, exc_info=True)
+
+        # Phase 3 Item 1: Log one line per strategy per cycle
+        for strat_name, s_data in strategy_stats.items():
+            top_rejections = sorted(s_data["rejections"].items(), key=lambda x: x[1], reverse=True)[:3]
+            rej_summary = ", ".join(f"{k}:{v}" for k, v in top_rejections) if top_rejections else "none"
+            logger.info(
+                "📊 Strategy Cycle Stats [%s]: evaluated=%d, proposals=%d, errors=%d, top_rejections={%s}",
+                strat_name,
+                s_data["evaluated"],
+                s_data["proposals"],
+                s_data["errors"],
+                rej_summary,
+            )
 
         # Feed health evaluation across scanned universe (Step 5/6)
         fail_ratio = (feed_failures / scanned_count) if scanned_count > 0 else 0.0
@@ -1121,12 +1175,13 @@ class TradingEngine:
             except Exception:
                 pass
 
-        # Check if entries are frozen (macros:freeze:data_feed or permanent kill switches)
+        # Check if entries are frozen (macros:freeze:data_feed, kill switches, ip mismatch)
         feed_freeze = self.r.get(DATA_FEED_FREEZE_KEY)
         kill_switch = self.r.get(LOSS_LIMIT_FREEZE_KEY)
         global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
-        if feed_freeze or kill_switch or global_freeze:
-            freeze_cause = feed_freeze or kill_switch or global_freeze
+        ip_freeze = self.r.get("macros:freeze:ip_mismatch")
+        if feed_freeze or kill_switch or global_freeze or ip_freeze:
+            freeze_cause = feed_freeze or kill_switch or global_freeze or ip_freeze
             if isinstance(freeze_cause, bytes):
                 freeze_cause = freeze_cause.decode("utf-8")
             logger.info("⏸ Trading entries frozen (%s); skipping order routing while maintaining feed health.", freeze_cause)

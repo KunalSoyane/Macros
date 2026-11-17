@@ -69,15 +69,19 @@ class BreakoutStrategy(BaseStrategy):
         snapshot: TechnicalSnapshot,
         regime: RegimeSnapshot,
     ) -> Proposal | None:
+        self.last_reject = None
         if regime.regime_label not in _ACTIVE_REGIMES:
+            self.last_reject = "regime_not_allowed"
             return None
 
         price = snapshot.last_close
         if price <= 0 or snapshot.atr_14 <= 0:
+            self.last_reject = "invalid_price_or_atr"
             return None
 
         volume_ratio = self._volume / self._avg_volume
         if volume_ratio < self.volume_ratio_min:
+            self.last_reject = "volume_surge_unmet"
             return None
 
         dc = snapshot.donchian
@@ -89,6 +93,7 @@ class BreakoutStrategy(BaseStrategy):
         elif price < dc.lower and regime.regime_label in _SELL_REGIMES:
             side = "SELL"
         else:
+            self.last_reject = "donchian_band_unmet"
             return None
 
         # Confidence: volume surge, normalised [0.5, 1.0]
@@ -111,6 +116,7 @@ class BreakoutStrategy(BaseStrategy):
             max_leverage=self.max_leverage,
         )
         if sizing.requested_qty == 0:
+            self.last_reject = "zero_qty_sizing"
             return None
 
         return Proposal(

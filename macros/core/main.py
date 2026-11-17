@@ -21,22 +21,54 @@ logger = logging.getLogger(__name__)
 async def main() -> None:
     configure_logging_redaction(service_name="core")
 
-    logger.info('"macros-core starting"')
-    logger.info('"config: %s"', log_startup_config())
+    logger.info("macros-core starting")
+    logger.info("config: %s", log_startup_config())
 
-    if settings.MACROS_ENV == "live":
+    if settings.MACROS_ENV == "live" or settings.LIVE_TRADING_ARMED:
+        reasons: list[str] = []
         if not settings.LIVE_TRADING_ARMED:
-            logger.critical('"LIVE mode blocked: LIVE_TRADING_ARMED is not set to true — exiting"')
-            sys.exit(1)
-        logger.warning('"⚠️ LIVE TRADING MODE IS ACTIVE — REAL ORDERS WILL BE ROUTED TO UPSTOX ⚠️"')
+            reasons.append("LIVE_TRADING_ARMED is false")
+        if not getattr(settings, "LIVE_PHASE_L_CONFIRMED", False):
+            reasons.append("LIVE_PHASE_L_CONFIRMED is false")
 
-    logger.info('"macros-core active — launching autonomous TradingEngine"')
+        # Preflight checks: DB, Redis, Risk Guard
+        try:
+            from core.data.db import get_db_session
+            from sqlalchemy import text
+            with get_db_session() as session:
+                session.execute(text("SELECT 1"))
+        except Exception as db_exc:
+            reasons.append(f"DB preflight failed: {db_exc}")
+
+        try:
+            from login.upstox_login import get_redis_client
+            r = get_redis_client()
+            if not r or not r.ping():
+                reasons.append("Redis ping failed")
+        except Exception as r_exc:
+            reasons.append(f"Redis preflight failed: {r_exc}")
+
+        try:
+            import httpx
+            rg_resp = httpx.get(f"{settings.RISK_GUARD_URL}/health", timeout=3.0)
+            if rg_resp.status_code != 200:
+                reasons.append(f"Risk Guard unhealthy (HTTP {rg_resp.status_code})")
+        except Exception as rg_exc:
+            reasons.append(f"Risk Guard unreachable: {rg_exc}")
+
+        if reasons:
+            logger.critical("STARTUP REFUSED (LIVE_TRADING_ARMED=%s): %s", settings.LIVE_TRADING_ARMED, "; ".join(reasons))
+            sys.exit(1)
+
+        logger.warning("⚠️ LIVE TRADING MODE IS ACTIVE — REAL ORDERS WILL BE ROUTED TO UPSTOX ⚠️")
+
+    logger.info("macros-core active — launching autonomous TradingEngine")
 
     try:
         from core.engine import TradingEngine
         engine = TradingEngine()
     except Exception as exc:
-        logger.error('"Failed to initialize TradingEngine: %s"', exc)
+        logger.error("Failed to initialize TradingEngine: %s", exc)
         engine = None
 
     # Note: Learner is now decoupled into standalone macros-learner container.
@@ -45,6 +77,7 @@ async def main() -> None:
     is_cycle_running = False
 
     from core.learner.scheduler import IST, is_market_open
+    import time
 
     while True:
         cycle_start = asyncio.get_running_loop().time()
@@ -53,12 +86,12 @@ async def main() -> None:
 
         if not market_open:
             logger.info(
-                '"Market closed (outside 09:00 - 15:30 IST, current=%s IST) — TradingEngine idling until 09:00 IST open. Self-learning and backtesting active in background."',
+                "Market closed (outside 09:00 - 15:30 IST, current=%s IST) — TradingEngine idling until 09:00 IST open. Self-learning and backtesting active in background.",
                 now_ist.strftime("%H:%M:%S"),
             )
         elif engine is not None:
             if is_cycle_running:
-                logger.warning('"Previous cycle still running — skipping this 5m cycle tick (P6)"')
+                logger.warning("Previous cycle still running — skipping this 5m cycle tick (P6)")
             else:
                 cycle_budget = float(getattr(settings, "CYCLE_SECONDS", 300.0))
                 try:
@@ -68,14 +101,30 @@ async def main() -> None:
                         asyncio.to_thread(engine.run_cycle),
                         timeout=cycle_budget,
                     )
-                    logger.info('"Cycle completed successfully: %s"', summary)
+                    logger.info("Cycle completed successfully: %s", summary)
+                    try:
+                        if engine.r:
+                            engine.r.set("macros:health:core:consecutive_failures", "0")
+                            engine.r.set("macros:health:core:last_cycle_ts", str(int(time.time())))
+                    except Exception:
+                        pass
                 except TimeoutError:
+                    try:
+                        if engine.r:
+                            engine.r.incr("macros:health:core:consecutive_failures")
+                    except Exception:
+                        pass
                     logger.error(
-                        '"Decision cycle timed out (exceeded %ds budget) — skipped remainder."',
+                        "Decision cycle timed out (exceeded %ds budget) — skipped remainder.",
                         int(cycle_budget),
                     )
                 except Exception as exc:
-                    logger.error('"Decision cycle failed with error: %s"', exc, exc_info=True)
+                    try:
+                        if engine.r:
+                            engine.r.incr("macros:health:core:consecutive_failures")
+                    except Exception:
+                        pass
+                    logger.error("Decision cycle failed with error: %s", exc, exc_info=True)
                 finally:
                     is_cycle_running = False
 

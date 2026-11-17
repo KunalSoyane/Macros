@@ -14,7 +14,9 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from datetime import datetime, time as dt_time
 from typing import Any
+import zoneinfo
 
 import redis
 
@@ -106,6 +108,28 @@ class RiskGuard:
                 reason=reason,
             )
             return decision, None
+
+        # ── 1c. Time Cutoff Check (Step 0.h) ──────────────────────────────────
+        if not is_exit:
+            now_ist = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata"))
+            cutoff_str = getattr(settings, "ENTRY_CUTOFF_IST", "15:00") if settings is not None else "15:00"
+            try:
+                ch, cm = [int(x) for x in cutoff_str.split(":")]
+                cutoff_time = dt_time(ch, cm)
+            except Exception:
+                cutoff_time = dt_time(15, 0)
+            if now_ist.time() >= cutoff_time:
+                reason = f"Entry rejected: Past intraday entry cutoff {cutoff_str} IST (current time {now_ist.strftime('%H:%M')} IST)"
+                decision = self._record_decision(
+                    proposal_id=proposal_id,
+                    symbol=symbol,
+                    strategy=strategy,
+                    verdict="REJECTED",
+                    requested_qty=requested_qty,
+                    approved_qty=0,
+                    reason=reason,
+                )
+                return decision, None
 
         # ── 2. Compliance Checks ───────────────────────────────────────────────
         try:
