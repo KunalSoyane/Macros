@@ -24,14 +24,14 @@ logger = logging.getLogger(__name__)
 async def main() -> None:
     configure_logging_redaction(service_name="learner")
 
-    logger.info('"macros-learner starting"')
-    logger.info('"config: %s"', log_startup_config())
+    logger.info("macros-learner starting")
+    logger.info("config: %s", log_startup_config())
 
     try:
         orchestrator = LearnerOrchestrator()
         scheduler = PostMarketScheduler(orchestrator)
     except Exception as exc:
-        logger.critical('"Failed to initialize LearnerOrchestrator/Scheduler: %s"', exc, exc_info=True)
+        logger.critical("Failed to initialize LearnerOrchestrator/Scheduler: %s", exc, exc_info=True)
         sys.exit(1)
 
     if sys.platform != "win32":
@@ -45,19 +45,19 @@ async def main() -> None:
         except Exception:
             pass
 
-    logger.info('"macros-learner active — starting PostMarketScheduler loop"')
+    logger.info("macros-learner active — starting PostMarketScheduler loop")
     try:
         await scheduler.run()
     except asyncio.CancelledError:
-        logger.info('"macros-learner scheduler task cancelled"')
+        logger.info("macros-learner scheduler task cancelled")
     except Exception as exc:
-        logger.error('"macros-learner encountered unhandled error: %s"', exc, exc_info=True)
+        logger.error("macros-learner encountered unhandled error: %s", exc, exc_info=True)
     finally:
-        logger.info('"macros-learner shutdown complete"')
+        logger.info("macros-learner shutdown complete")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info('"macros-learner interrupted by keyboard — exiting"')
+        logger.info("macros-learner interrupted by keyboard — exiting")

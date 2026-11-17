@@ -40,7 +40,11 @@ class KillSwitchMonitor:
 
     def is_frozen(self) -> Tuple[bool, str | None]:
         """Check if trading entries are currently frozen in Redis."""
-        freeze_val = self.r.get(KILLSWITCH_REDIS_KEY)
+        freeze_val = (
+            self.r.get(KILLSWITCH_REDIS_KEY)
+            or self.r.get("macros:kill_switch")
+            or self.r.get("macros:freeze:global")
+        )
         if freeze_val:
             return True, str(freeze_val)
         return False, None

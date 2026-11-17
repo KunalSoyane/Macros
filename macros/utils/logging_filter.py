@@ -160,6 +160,12 @@ def configure_logging_redaction(
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
+    # Ensure uvicorn access logs propagate cleanly to JSONFormatter
+    for logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        u_log = logging.getLogger(logger_name)
+        u_log.handlers = []
+        u_log.propagate = True
+
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 

@@ -1177,7 +1177,7 @@ class TradingEngine:
 
         # Check if entries are frozen (macros:freeze:data_feed, kill switches, ip mismatch)
         feed_freeze = self.r.get(DATA_FEED_FREEZE_KEY)
-        kill_switch = self.r.get(LOSS_LIMIT_FREEZE_KEY)
+        kill_switch = self.r.get(LOSS_LIMIT_FREEZE_KEY) or self.r.get("macros:kill_switch")
         global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
         ip_freeze = self.r.get("macros:freeze:ip_mismatch")
         if feed_freeze or kill_switch or global_freeze or ip_freeze:

@@ -145,8 +145,12 @@ def test_compute_snapshot_crash_guard(caplog):
     fake_redis = MagicMock()
     fake_redis.get.return_value = None
 
+    import datetime as real_dt_mod
+    fake_now = real_dt_mod.datetime(2026, 11, 17, 10, 0, 0, tzinfo=IST)
+
     with caplog.at_level(logging.WARNING), \
          patch("core.engine.TradingEngine._is_market_open", return_value=True), \
+         patch("core.engine.datetime") as mock_dt, \
          patch("core.engine.get_redis_client", return_value=fake_redis), \
          patch("core.engine.DEFAULT_ACTIVE_INSTRUMENTS", syms), \
          patch("core.engine.DiscordAlerter.send_alert"), \
@@ -155,6 +159,8 @@ def test_compute_snapshot_crash_guard(caplog):
          patch("core.engine.TradingEngine._get_daily_bars", return_value=([105.0]*20, [95.0]*20, [100.0]*20)), \
          patch("core.engine.compute_snapshot", side_effect=fake_compute_snapshot), \
          patch("core.engine.get_db_session") as mock_db:
+        mock_dt.now.return_value = fake_now
+        mock_dt.side_effect = lambda *args, **kw: real_dt_mod.datetime(*args, **kw)
         mock_db.return_value.__enter__.return_value.scalars.return_value.all.return_value = []
         mock_db.return_value.__enter__.return_value.scalars.return_value.first.return_value = None
         engine = TradingEngine()
