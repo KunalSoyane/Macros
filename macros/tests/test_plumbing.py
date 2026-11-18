@@ -164,7 +164,7 @@ def test_strategy_bandit_default_arms_and_equal_initial_weights():
     samples = bandit.sample_weights()
     assert abs(sum(samples.values()) - 1.0) < 1e-3
     for name, w in samples.items():
-        assert w >= 0.10, f"Arm {name} starved below exploration floor: {w}"
+        assert w >= bandit.min_weight, f"Arm {name} starved below exploration floor: {w}"
 
 
 # ── 4. Backtester Shared Cost Engine Parity ──────────────────────────────────

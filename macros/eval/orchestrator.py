@@ -103,6 +103,7 @@ class PaperEvaluationOrchestrator:
         self.mock_redis = InMemoryMockRedis()
         self.open_positions: dict[str, dict[str, Any]] = {}
         self.risk_guard = RiskGuard(redis_client=self.mock_redis)  # type: ignore
+        self.risk_guard._db_available = False
         self.risk_guard.caps = RiskCapsValidator()
         self.risk_guard.killswitch.daily_loss_limit = daily_loss_cap
         self.risk_guard.killswitch.equity_floor = equity_floor

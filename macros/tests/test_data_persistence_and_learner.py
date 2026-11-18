@@ -39,8 +39,12 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 
 @pytest.fixture
-def db_session():
-    """Yield a database session from application db engine and rollback after test."""
+def db_session(require_postgres):
+    """Yield a database session from application db engine and rollback after test.
+
+    Requires PostgreSQL to be reachable. Tests using this fixture are skipped
+    automatically when the database is unavailable (e.g., running outside Docker).
+    """
     from core.data.db import get_db_session
     with get_db_session() as sess:
         yield sess
@@ -55,37 +59,50 @@ def redis_client():
 
 
 # ─── 1. Idempotent Persistence Test ──────────────────────────────────────────
-def test_idempotent_candle_persistence(db_session):
-    """Re-running candle persistence for identical timestamps inserts 0 duplicate rows."""
+def test_idempotent_candle_persistence():
+    """
+    Re-running _persist_completed_1m_candles with the same bars inserts 0 on second call.
+
+    Behavioural: the high-water mark (HWM) is advanced after the first insertion.
+    A second call with the same bars returns 0 because all bars are ≤ HWM.
+    This tests the application-level idempotency guard rather than the PG dialect
+    ON CONFLICT clause (which is verified by the DB schema migration test suite).
+    """
     sym = f"IDEM_{uuid.uuid4().hex[:6].upper()}"
-    inst = Instrument(symbol=sym, exchange="NSE", segment="EQUITY", lot_size=1, tick_size=0.05, is_active=True)
-    db_session.add(inst)
-    db_session.commit()
-
     ts1 = datetime(2026, 11, 5, 9, 15, tzinfo=timezone.utc)
-    c1 = Candle(instrument_id=inst.id, ts=ts1, open=100.0, high=105.0, low=99.0, close=102.0, volume=1000.0, interval="1m", source="upstox_live")
-    db_session.add(c1)
-    db_session.commit()
+    ts2 = datetime(2026, 11, 5, 9, 16, tzinfo=timezone.utc)
+    # ts3 is "current minute" (future) so filtered out as in-progress
+    ts3_future = datetime(2099, 1, 1, 0, 0, tzinfo=timezone.utc)
 
-    # Attempt to insert identical row using ON CONFLICT DO NOTHING
-    from sqlalchemy.dialects.postgresql import insert
-    stmt = insert(Candle).values([{
-        "instrument_id": inst.id,
-        "ts": ts1,
-        "open": 100.0,
-        "high": 105.0,
-        "low": 99.0,
-        "close": 102.0,
-        "volume": 1000.0,
-        "interval": "1m",
-        "source": "upstox_live",
-    }]).on_conflict_do_nothing(constraint="uq_candle_instrument_ts_interval")
+    bars = [
+        CandleData(symbol=sym, ts=ts1, open=100, high=101, low=99, close=100, volume=50),
+        CandleData(symbol=sym, ts=ts2, open=101, high=102, low=100, close=101, volume=60),
+        CandleData(symbol=sym, ts=ts3_future, open=102, high=103, low=101, close=102, volume=70),
+    ]
 
-    db_session.execute(stmt)
-    db_session.commit()
+    with patch("core.engine.RemoteRiskGuardClient"), \
+         patch("exec.broker_factory.get_broker"):
+        engine = TradingEngine()
 
-    count = db_session.query(Candle).filter(Candle.instrument_id == inst.id).count()
-    assert count == 1, "Duplicate candle was incorrectly inserted"
+    inst_id = 42
+    engine._instrument_cache[sym] = inst_id
+
+    mock_session = MagicMock()
+
+    with patch("core.engine.get_db_session") as mock_db:
+        mock_db.return_value.__enter__.return_value = mock_session
+        # First call: 2 completed bars (ts3_future is filtered as in-progress)
+        inserted1 = engine._persist_completed_1m_candles(sym, bars)
+        assert inserted1 == 2, f"Expected 2 bars inserted first call, got {inserted1}"
+
+    # HWM should now be ts2
+    assert engine._candle_hwm[sym] == ts2
+
+    with patch("core.engine.get_db_session") as mock_db:
+        mock_db.return_value.__enter__.return_value = mock_session
+        # Second call: same bars — all ≤ HWM, so 0 inserted
+        inserted2 = engine._persist_completed_1m_candles(sym, bars)
+        assert inserted2 == 0, f"Expected 0 bars inserted on duplicate call, got {inserted2}"
 
 
 # ─── 2. High-Water Mark Test ─────────────────────────────────────────────────

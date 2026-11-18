@@ -56,6 +56,7 @@ def test_synthetic_candles_blocked_in_paper_mode() -> None:
     fake_redis = MagicMock()
     with (
         _FrozenPatch(settings, "MACROS_ENV", "paper"),
+        _FrozenPatch(settings, "ENTRY_CUTOFF_IST", "23:59"),
         patch("core.engine.get_redis_client", return_value=fake_redis),
     ):
         engine = TradingEngine()
@@ -70,6 +71,7 @@ def test_failed_fetch_triggers_freeze_and_alert() -> None:
 
     with (
         _FrozenPatch(settings, "MACROS_ENV", "paper"),
+        _FrozenPatch(settings, "ENTRY_CUTOFF_IST", "23:59"),
         patch("core.engine.get_redis_client", return_value=fake_redis),
         patch("core.engine.UpstoxDataClient.fetch_intraday_candles", return_value=[]),
         patch("core.engine.UpstoxDataClient.fetch_historical_candles", return_value=[]),

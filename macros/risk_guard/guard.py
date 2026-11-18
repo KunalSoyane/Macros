@@ -49,6 +49,7 @@ class RiskGuard:
         self.shrink = shrink_proposal_size
         self.compliance = ComplianceValidator()
         self.killswitch = KillSwitchMonitor(redis_client=self.r)
+        self._db_available: bool | None = None
 
     def process_proposal(
         self,
@@ -306,9 +307,14 @@ class RiskGuard:
             shrink_applied=shrink_applied,
             reason=reason,
         )
+        if self._db_available is False:
+            return decision
+
         try:
             with get_db_session() as session:
                 session.add(decision)
+            self._db_available = True
         except Exception as exc:
+            self._db_available = False
             logger.debug("Could not record decision in DB (offline/test mode): %s", exc)
         return decision

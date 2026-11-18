@@ -79,14 +79,12 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
-    env_file: .env
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
-      RISK_SIGNING_KEY: ""
       RISK_GUARD_URL: http://risk-guard:8000
       START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
       DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}

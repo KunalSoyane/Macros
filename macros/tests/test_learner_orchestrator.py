@@ -12,10 +12,18 @@ from core.learner.orchestrator import LearnerOrchestrator
 async def test_orchestrator_cooldown_blocks_run():
     orchestrator = LearnerOrchestrator()
 
-    with patch.object(orchestrator, "_in_cooldown", return_value=True):
-        with patch.object(orchestrator, "_write_run_row"):
-            res = await orchestrator.run_once()
-            assert res["status"] == "SKIPPED"
+    with (
+        patch.object(orchestrator, "_in_cooldown", return_value=True),
+        patch.object(orchestrator, "_write_run_row"),
+        patch("core.learner.orchestrator.get_db_session") as mock_db,
+    ):
+        mock_sess = MagicMock()
+        mock_sess.execute.return_value.scalar.return_value = 10
+        mock_sess.execute.return_value.scalar_one_or_none.return_value = None
+        mock_db.return_value.__enter__.return_value = mock_sess
+
+        res = await orchestrator.run_once()
+        assert res["status"] == "SKIPPED"
 
 
 @pytest.mark.anyio
@@ -32,6 +40,8 @@ async def test_orchestrator_normal_cycle_unchanged():
         patch("core.learner.orchestrator.get_db_session") as mock_db,
     ):
         mock_sess = MagicMock()
+        mock_sess.execute.return_value.scalar.return_value = 10
+        mock_sess.execute.return_value.scalar_one_or_none.return_value = None
         mock_db.return_value.__enter__.return_value = mock_sess
 
         res = await orchestrator.run_once()
