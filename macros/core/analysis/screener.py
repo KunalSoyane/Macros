@@ -77,9 +77,11 @@ class SymbolScreener:
 
     def __init__(
         self,
+        top_n: int | None = None,
         stale_threshold_bars: int = 2,
         interval_seconds: int = 300,
     ) -> None:
+        self.top_n = top_n
         self.stale_threshold_bars = stale_threshold_bars
         self.interval_seconds = interval_seconds
 
@@ -179,8 +181,10 @@ class SymbolScreener:
                 )
             )
 
-        # Sort by score descending; full equity list — no arbitrary truncation
+        # Sort by score descending; full equity list when top_n is None, otherwise top_n
         shortlist.sort(key=lambda s: s.score, reverse=True)
+        if self.top_n is not None:
+            shortlist = shortlist[: self.top_n]
 
         logger.info(
             "Screener: sector=%r shortlist=%d rejected=%d",
