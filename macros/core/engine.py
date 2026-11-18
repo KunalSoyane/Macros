@@ -1184,6 +1184,15 @@ class TradingEngine:
         )
         global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
         ip_freeze = self.r.get("macros:freeze:ip_mismatch")
+        if ip_freeze:
+            if getattr(settings, "MACROS_ENV", "paper") == "paper":
+                freeze_str = ip_freeze.decode("utf-8") if isinstance(ip_freeze, bytes) else str(ip_freeze)
+                logger.warning(
+                    "WARNING: IP mismatch freeze present (%s), but running in paper mode — proceeding without blocking paper cycle.",
+                    freeze_str,
+                )
+                ip_freeze = None
+
         if feed_freeze or kill_switch or global_freeze or ip_freeze:
             freeze_cause = feed_freeze or kill_switch or global_freeze or ip_freeze
             if isinstance(freeze_cause, bytes):

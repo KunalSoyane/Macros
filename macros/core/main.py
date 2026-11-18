@@ -47,6 +47,12 @@ async def main() -> None:
                     val = val.decode("utf-8", errors="replace")
                 freeze_state[k] = val
             logger.info("Startup Redis freeze state: %s", freeze_state)
+            if freeze_state.get("macros:freeze:ip_mismatch"):
+                if getattr(settings, "MACROS_ENV", "paper") == "paper":
+                    logger.warning(
+                        "WARNING: IP mismatch freeze active (%s) in paper mode — proceeding without blocking paper cycle.",
+                        freeze_state["macros:freeze:ip_mismatch"],
+                    )
     except Exception as fz_err:
         logger.debug("Could not log startup freeze state: %s", fz_err)
 
@@ -75,7 +81,13 @@ async def main() -> None:
                 if ip_freeze:
                     if isinstance(ip_freeze, bytes):
                         ip_freeze = ip_freeze.decode("utf-8", errors="replace")
-                    reasons.append(f"IP mismatch freeze active: {ip_freeze}")
+                    if getattr(settings, "MACROS_ENV", "paper") == "paper":
+                        logger.warning(
+                            "WARNING: IP mismatch freeze active (%s) in paper mode — proceeding without blocking paper cycle.",
+                            ip_freeze,
+                        )
+                    else:
+                        reasons.append(f"IP mismatch freeze active: {ip_freeze}")
                 ks_freeze = (
                     r.get(settings.LOSS_LIMIT_FREEZE_KEY)
                     or r.get("macros:kill_switch")
