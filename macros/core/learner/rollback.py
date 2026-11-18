@@ -70,6 +70,14 @@ class RollbackEvent:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class RollbackEvent:
+    triggered: bool
+    version_reverted_to: int | None = None
+    reverted_parameters: dict[str, float] | None = None
+    reason: str = ""
+
+
 class RollbackManager:
     """Tracks parameter versions and automatically triggers rollback upon performance degradation."""
 
@@ -103,6 +111,41 @@ class RollbackManager:
         self.snapshots.append(snap)
         self.active_version = new_version
         return snap
+
+    def check_and_rollback(
+        self,
+        current_parameters: dict[str, float],
+        post_win_rate: float,
+        post_sharpe: float,
+        post_dd_pct: float,
+    ) -> RollbackEvent:
+        if len(self.snapshots) < 2:
+            return RollbackEvent(triggered=False, reason="Insufficient snapshots")
+
+        current_snap = self.snapshots[-1]
+        prev_snap = self.snapshots[-2]
+
+        wr_drop = current_snap.baseline_win_rate - post_win_rate
+        sharpe_drop = current_snap.baseline_sharpe - post_sharpe
+        dd_increase = post_dd_pct - current_snap.baseline_dd_pct
+
+        if wr_drop > self.win_rate_drop_threshold:
+            self.active_version = prev_snap.version
+            return RollbackEvent(
+                triggered=True,
+                version_reverted_to=prev_snap.version,
+                reverted_parameters=dict(prev_snap.parameters),
+                reason=f"Win rate fell from {current_snap.baseline_win_rate:.2f} to {post_win_rate:.2f} (drop {wr_drop:.2f} > {self.win_rate_drop_threshold:.2f})",
+            )
+        if sharpe_drop > self.sharpe_drop_threshold:
+            self.active_version = prev_snap.version
+            return RollbackEvent(
+                triggered=True,
+                version_reverted_to=prev_snap.version,
+                reverted_parameters=dict(prev_snap.parameters),
+                reason=f"Sharpe fell from {current_snap.baseline_sharpe:.2f} to {post_sharpe:.2f}",
+            )
+        return RollbackEvent(triggered=False)
 
 
 @dataclass

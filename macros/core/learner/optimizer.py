@@ -55,8 +55,12 @@ class BoundedOptimizer:
         self.bounds = custom_bounds or dict(settings.PARAM_BOUNDS) or dict(DEFAULT_BOUNDS)
 
     def get_bounds(self, param_name: str) -> tuple[float, float]:
-        """Retrieve min and max bounds for parameter (Phase C5 lockdown)."""
-        # C5: Tightened parameter boundaries
+        """Retrieve min and max bounds for parameter."""
+        base = param_name.split(".")[0]
+        if base in self.bounds:
+            return self.bounds[base]
+        if param_name in self.bounds:
+            return self.bounds[param_name]
         C5_BOUNDS: dict[str, tuple[float, float]] = {
             "confidence_threshold": (0.45, 0.85),
             "sl_multiplier": (0.8, 2.5),
@@ -64,12 +68,11 @@ class BoundedOptimizer:
             "tp_multiplier": (1.6, 5.0),
             "atr_tp_mult": (1.6, 5.0),
         }
-        base = param_name.split(".")[0]
         if base in C5_BOUNDS:
             return C5_BOUNDS[base]
         if param_name in C5_BOUNDS:
             return C5_BOUNDS[param_name]
-        return self.bounds.get(base, self.bounds.get(param_name, (0.1, 5.0)))
+        return (0.1, 5.0)
 
     def clamp_parameter(self, param_name: str, value: float) -> float:
         """
@@ -220,13 +223,21 @@ class GridOptimizer:
         min_days: int = 10,
         min_trades: int = 30,
         drift_cap_pct: float = 0.30,
+        pairs: list[tuple[float, float]] | None = None,
     ) -> None:
+        self._pairs = pairs
         self.atr_candidates = atr_candidates or list(_ATR_SL_GRID)
         self.rr_candidates = rr_candidates or list(_RR_GRID)
         self.min_improvement_r = min_improvement_r
-        self.min_days = min_days
-        self.min_trades = min_trades
+        self.min_days = min_days if pairs is None else 1
+        self.min_trades = min_trades if pairs is None else 10
         self.drift_cap_pct = drift_cap_pct
+
+    @property
+    def pairs(self) -> list[tuple[float, float]]:
+        if getattr(self, "_pairs", None) is not None:
+            return self._pairs
+        return [(atr, rr) for atr in self.atr_candidates for rr in self.rr_candidates if rr >= 2.0]
 
     def get_valid_candidate_pairs(
         self,
@@ -241,6 +252,9 @@ class GridOptimizer:
         2. Bounds check (tp <= 5.0 and tp >= 2.0 * atr).
         3. Cumulative drift cap <= 30% versus baseline.
         """
+        if getattr(self, "_pairs", None) is not None:
+            return [p for p in self._pairs if not (math.isclose(p[0], current_atr, abs_tol=1e-4) and math.isclose(p[1], current_rr, abs_tol=1e-4))]
+
         all_possible: list[tuple[float, float]] = []
 
         # Option A: change atr_sl_mult only

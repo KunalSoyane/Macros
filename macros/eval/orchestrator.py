@@ -301,11 +301,13 @@ class PaperEvaluationOrchestrator:
                         "product": "MIS",
                         "segment": "EQUITY",
                         "leverage": 1.0,
+                        "ts": bar_time.isoformat(),
                     },
                     current_equity=self.equity,
                     current_daily_pnl=current_daily_pnl,
                     current_open_positions=len(self.open_positions),
                     available_cash=self.equity,
+                    current_time=bar_time,
                 )
 
                 decision_verdict = getattr(decision, "verdict", "REJECTED")

@@ -36,9 +36,13 @@ def test_learner_main_lifecycle():
 def test_learner_health_check_success():
     """Verify health check exits with code 0 on DB success."""
     with patch("core.data.db.get_db_session") as mock_get_session, \
+         patch("login.upstox_login.get_redis_client") as mock_get_redis, \
          patch("sys.exit", side_effect=SystemExit) as mock_exit:
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
+        mock_r = MagicMock()
+        mock_r.ping.return_value = True
+        mock_get_redis.return_value = mock_r
 
         with pytest.raises(SystemExit):
             health_main()

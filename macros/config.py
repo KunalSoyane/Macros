@@ -394,11 +394,11 @@ class Settings(BaseSettings):
 
     PARAM_BOUNDS: dict[str, tuple[float, float]] = Field(
         default_factory=lambda: {
-            "strategy_weight": (0.0, 1.0),
-            "confidence_threshold": (0.3, 0.9),
+            "strategy_weight": (0.05, 0.80),
+            "confidence_threshold": (0.45, 0.85),
             "sizing_multiplier": (0.5, 2.0),
-            "tp_multiplier": (1.0, 5.0),
-            "sl_multiplier": (0.5, 2.0),
+            "tp_multiplier": (1.6, 5.0),
+            "sl_multiplier": (0.8, 2.5),
             # Strategy parameter bounds
             "orb_range_bars": (1.0, 12.0),
             "orb_volume_mult": (1.0, 3.0),

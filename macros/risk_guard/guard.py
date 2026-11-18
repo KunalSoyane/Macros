@@ -59,6 +59,7 @@ class RiskGuard:
         available_cash: float,
         open_positions_notional: float = 0.0,
         open_positions_used_margin: float = 0.0,
+        current_time: Any | None = None,
     ) -> tuple[Decision, dict[str, Any] | None]:
         """
         Evaluate a trade proposal.
@@ -110,16 +111,30 @@ class RiskGuard:
             return decision, None
 
         # ── 1c. Time Cutoff Check (Step 0.h) ──────────────────────────────────
-        if not is_exit:
-            now_ist = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata"))
+        if not is_exit and segment != "CRYPTO":
+            if current_time is not None:
+                if isinstance(current_time, datetime):
+                    now_ist = current_time.astimezone(zoneinfo.ZoneInfo("Asia/Kolkata")) if current_time.tzinfo else current_time
+                    check_time = now_ist.time()
+                else:
+                    check_time = current_time
+            elif proposal.get("ts"):
+                try:
+                    p_dt = datetime.fromisoformat(str(proposal["ts"]))
+                    check_time = p_dt.astimezone(zoneinfo.ZoneInfo("Asia/Kolkata")).time() if p_dt.tzinfo else p_dt.time()
+                except Exception:
+                    check_time = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata")).time()
+            else:
+                check_time = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata")).time()
+
             cutoff_str = getattr(settings, "ENTRY_CUTOFF_IST", "15:00") if settings is not None else "15:00"
             try:
                 ch, cm = [int(x) for x in cutoff_str.split(":")]
                 cutoff_time = dt_time(ch, cm)
             except Exception:
                 cutoff_time = dt_time(15, 0)
-            if now_ist.time() >= cutoff_time:
-                reason = f"Entry rejected: Past intraday entry cutoff {cutoff_str} IST (current time {now_ist.strftime('%H:%M')} IST)"
+            if check_time >= cutoff_time:
+                reason = f"Entry rejected: Past intraday entry cutoff {cutoff_str} IST (current time {check_time.strftime('%H:%M')} IST)"
                 decision = self._record_decision(
                     proposal_id=proposal_id,
                     symbol=symbol,

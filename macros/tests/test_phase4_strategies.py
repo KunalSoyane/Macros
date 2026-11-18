@@ -68,6 +68,7 @@ def _make_snapshot(
     vwap: float = 108.0,
     price: float = 112.0,
     vol_ratio: float = 1.0,
+    adx_14: float = 15.0,
 ) -> TechnicalSnapshot:
     return TechnicalSnapshot(
         symbol=symbol,
@@ -80,6 +81,7 @@ def _make_snapshot(
         vwap=vwap,
         donchian=DonchianBand(upper=price + 5, lower=price - 5, mid=price),
         last_close=price,
+        adx_14=adx_14,
     )
 
 
