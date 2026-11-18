@@ -1114,6 +1114,13 @@ class TradingEngine:
                     fee_R=viab_res.size_result.fee_R,
                     reject_reason="fee_viability_gate",
                 )
+                for strat in self.strategies:
+                    stats = strategy_stats.setdefault(
+                        strat.name,
+                        {"evaluated": 0, "proposals": 0, "errors": 0, "rejections": {}},
+                    )
+                    stats["evaluated"] += 1
+                    stats["rejections"]["fee_viability_gate"] = stats["rejections"].get("fee_viability_gate", 0) + 1
                 continue
 
             # Run strategies
