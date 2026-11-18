@@ -2,8 +2,8 @@
 risk_guard/killswitch.py — Kill switch for daily loss limit and equity floor.
 
 Rules:
-- Daily loss limit: ₹100 freeze (stated)
-- Equity floor: ₹800 freeze (stated)
+- Daily loss limit: settings.DAILY_LOSS_LIMIT_INR (default ₹1,000 / 10% of start capital)
+- Equity floor: settings.EQUITY_FLOOR_INR (default ₹8,000 / 80% of start capital)
 - When frozen: All new entries are blocked. Exit orders are allowed to run.
 """
 
@@ -35,8 +35,12 @@ class KillSwitchMonitor:
         equity_floor: float | None = None,
     ) -> None:
         self.r = redis_client or get_redis_client()
-        self.daily_loss_limit = daily_loss_limit or settings.DAILY_LOSS_LIMIT_INR
-        self.equity_floor = equity_floor or settings.EQUITY_FLOOR_INR
+        self.daily_loss_limit = (
+            daily_loss_limit if daily_loss_limit is not None else float(settings.DAILY_LOSS_LIMIT_INR)
+        )
+        self.equity_floor = (
+            equity_floor if equity_floor is not None else float(settings.EQUITY_FLOOR_INR)
+        )
 
     def is_frozen(self) -> Tuple[bool, str | None]:
         """Check if trading entries are currently frozen in Redis."""
@@ -44,6 +48,7 @@ class KillSwitchMonitor:
             self.r.get(KILLSWITCH_REDIS_KEY)
             or self.r.get("macros:kill_switch")
             or self.r.get("macros:freeze:global")
+            or self.r.get("macros:paused")
         )
         if freeze_val:
             return True, str(freeze_val)
@@ -86,13 +91,13 @@ class KillSwitchMonitor:
         Returns:
           (is_frozen, reason)
         """
-        # 1. Daily loss threshold: loss >= DAILY_LOSS_LIMIT_INR (i.e. daily_pnl <= -100)
+        # 1. Daily loss threshold: loss >= DAILY_LOSS_LIMIT_INR (i.e. daily_pnl <= -daily_loss_limit)
         if current_daily_pnl <= -abs(self.daily_loss_limit):
             reason = f"Daily loss limit breached: PnL=₹{current_daily_pnl:.2f} (Limit: -₹{self.daily_loss_limit:.2f})"
             self.trigger_freeze(reason, current_equity, current_daily_pnl)
             return True, reason
 
-        # 2. Equity floor threshold: equity <= EQUITY_FLOOR_INR (i.e. equity <= 800)
+        # 2. Equity floor threshold: equity <= EQUITY_FLOOR_INR (i.e. equity <= equity_floor)
         if current_equity <= self.equity_floor:
             reason = f"Equity floor breached: Equity=₹{current_equity:.2f} (Floor: ₹{self.equity_floor:.2f})"
             self.trigger_freeze(reason, current_equity, current_daily_pnl)

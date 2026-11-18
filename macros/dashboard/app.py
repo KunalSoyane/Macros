@@ -420,3 +420,8 @@ async def api_kronos_accuracy(session: AuthSession) -> JSONResponse:
     client = KronosClient()
     metrics = client.get_accuracy_metrics()
     return JSONResponse(metrics)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("dashboard.app:app", host="0.0.0.0", port=8080, log_config=None)

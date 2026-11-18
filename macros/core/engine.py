@@ -1177,7 +1177,11 @@ class TradingEngine:
 
         # Check if entries are frozen (macros:freeze:data_feed, kill switches, ip mismatch)
         feed_freeze = self.r.get(DATA_FEED_FREEZE_KEY)
-        kill_switch = self.r.get(LOSS_LIMIT_FREEZE_KEY) or self.r.get("macros:kill_switch")
+        kill_switch = (
+            self.r.get(LOSS_LIMIT_FREEZE_KEY)
+            or self.r.get("macros:kill_switch")
+            or self.r.get("macros:paused")
+        )
         global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
         ip_freeze = self.r.get("macros:freeze:ip_mismatch")
         if feed_freeze or kill_switch or global_freeze or ip_freeze:
@@ -1318,6 +1322,13 @@ class TradingEngine:
                         ep_final.kronos_delta,
                         ep_final.adjusted_confidence,
                         ep.adjusted_confidence,
+                    )
+                else:
+                    logger.info(
+                        "🤖 Kronos influence on %s is 0.0000 (circuit_open=%s, signal=%s)",
+                        ep_final.proposal.symbol,
+                        self.kronos_client.is_circuit_open(),
+                        "none" if kron_res is None else str(kron_res.get("direction")),
                     )
             enriched_list = kronos_enriched
 

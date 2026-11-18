@@ -12,6 +12,8 @@ import logging
 import sys
 
 from config import log_startup_config, settings
+from core.data.db import get_db_session
+from login.upstox_login import get_redis_client
 from utils.logging_filter import configure_logging_redaction
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,28 @@ async def main() -> None:
     logger.info("macros-exec starting")
     logger.info("config: %s", log_startup_config())
 
+    # Log Redis freeze state at startup
+    try:
+        r_init = get_redis_client()
+        if r_init:
+            freeze_keys = [
+                settings.GLOBAL_FREEZE_KEY,
+                settings.LOSS_LIMIT_FREEZE_KEY,
+                settings.DATA_FEED_FREEZE_KEY,
+                "macros:kill_switch",
+                "macros:paused",
+                "macros:freeze:ip_mismatch",
+            ]
+            freeze_state = {}
+            for k in freeze_keys:
+                val = r_init.get(k)
+                if isinstance(val, bytes):
+                    val = val.decode("utf-8", errors="replace")
+                freeze_state[k] = val
+            logger.info("Startup Redis freeze state: %s", freeze_state)
+    except Exception as fz_err:
+        logger.debug("Could not log startup freeze state: %s", fz_err)
+
     if settings.MACROS_ENV == "live" or settings.LIVE_TRADING_ARMED:
         reasons: list[str] = []
         if not settings.LIVE_TRADING_ARMED:
@@ -32,7 +56,6 @@ async def main() -> None:
 
         # Preflight checks: DB & Redis
         try:
-            from core.data.db import get_db_session
             from sqlalchemy import text
             with get_db_session() as session:
                 session.execute(text("SELECT 1"))
@@ -40,10 +63,25 @@ async def main() -> None:
             reasons.append(f"DB preflight failed: {db_exc}")
 
         try:
-            from login.upstox_login import get_redis_client
             r = get_redis_client()
             if not r or not r.ping():
                 reasons.append("Redis ping failed")
+            else:
+                ip_freeze = r.get("macros:freeze:ip_mismatch")
+                if ip_freeze:
+                    if isinstance(ip_freeze, bytes):
+                        ip_freeze = ip_freeze.decode("utf-8", errors="replace")
+                    reasons.append(f"IP mismatch freeze active: {ip_freeze}")
+                ks_freeze = (
+                    r.get(settings.LOSS_LIMIT_FREEZE_KEY)
+                    or r.get("macros:kill_switch")
+                    or r.get(settings.GLOBAL_FREEZE_KEY)
+                    or r.get("macros:paused")
+                )
+                if ks_freeze:
+                    if isinstance(ks_freeze, bytes):
+                        ks_freeze = ks_freeze.decode("utf-8", errors="replace")
+                    reasons.append(f"Kill-switch freeze active: {ks_freeze}")
         except Exception as r_exc:
             reasons.append(f"Redis preflight failed: {r_exc}")
 

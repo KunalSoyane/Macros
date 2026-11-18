@@ -405,8 +405,13 @@ class PositionManager:
         log.info("🔭 Scanning %d open positions...", len(positions))
 
         # 4. Cutoff and Emergency Flags
-        # 15:15 IST EOD panic / square-off threshold
-        is_eod_panic = (now_ist.hour == 15 and now_ist.minute >= 15) or (now_ist.hour > 15)
+        # Intraday square-off threshold (reads settings.INTRADAY_SQUAREOFF_IST, default 15:20 IST)
+        try:
+            sq_h, sq_m = [int(x) for x in getattr(settings, "INTRADAY_SQUAREOFF_IST", "15:20").split(":")]
+            sq_time = dt_time(sq_h, sq_m)
+        except Exception:
+            sq_time = dt_time(15, 20)
+        is_eod_panic = now_ist.time() >= sq_time
         manual_panic_flag = os.path.exists(PANIC_FLAG)
         redis_killswitch_active = bool(self.r.get(KILLSWITCH_REDIS_KEY))
         manual_panic = manual_panic_flag or redis_killswitch_active
@@ -612,7 +617,7 @@ class PositionManager:
                 if manual_panic:
                     hit_reason = "🚨 MANUAL PANIC SQUARE-OFF"
                 elif is_eod_panic and product == "MIS" and segment == "EQUITY":
-                    hit_reason = "⏰ 3:15 PM AUTO-SQUARE-OFF"
+                    hit_reason = "⏰ AUTO-SQUARE-OFF"
                 elif is_long and (low_price <= sl or live_price <= sl):
                     hit_reason = "🛑 STOP LOSS HIT"
                     fill_price = sl
