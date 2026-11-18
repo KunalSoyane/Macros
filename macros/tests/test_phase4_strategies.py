@@ -649,3 +649,42 @@ class TestFeeModel:
         small = _default_fee_estimate(1000.0, 1000.0)
         large = _default_fee_estimate(10000.0, 10000.0)
         assert large > small
+
+
+# ─── 9. Strategy Reject Counter Parity (Item 9) ──────────────────────────────
+
+class TestStrategyRejectParity:
+    def test_return_none_equals_last_reject_assignments(self) -> None:
+        """Item 9: In each strategy's generate() method, count(return None) must equal count(last_reject assignments)."""
+        import ast
+        import glob
+        import os
+        strat_files = sorted(glob.glob("macros/core/strategies/*.py"))
+        assert len(strat_files) >= 9
+        for f in strat_files:
+            if os.path.basename(f) in (
+                "__init__.py", "base.py", "proposal.py", "runner.py",
+                "sandbox.py", "allocator.py", "sizing.py"
+            ):
+                continue
+            content = open(f, encoding="utf-8").read()
+            tree = ast.parse(content)
+            found_generate = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "generate":
+                    found_generate = True
+                    ret_none = 0
+                    reason_assigns = 0
+                    for child in ast.walk(node):
+                        if isinstance(child, ast.Return):
+                            if child.value is None or (isinstance(child.value, ast.Constant) and child.value.value is None):
+                                ret_none += 1
+                        elif isinstance(child, ast.Assign):
+                            for target in child.targets:
+                                if (isinstance(target, ast.Attribute) and target.attr == "last_reject") or (isinstance(target, ast.Name) and target.id == "last_reject"):
+                                    if not (isinstance(child.value, ast.Constant) and child.value.value is None):
+                                        reason_assigns += 1
+                    assert ret_none == reason_assigns, (
+                        f"{os.path.basename(f)} mismatch: return None={ret_none} vs last_reject assignments={reason_assigns}"
+                    )
+            assert found_generate, f"{os.path.basename(f)} missing generate() method"

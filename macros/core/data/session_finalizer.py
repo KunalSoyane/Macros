@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import insert
 from config import settings
 from core.data.client_upstox import UpstoxDataClient
 from core.data.db import get_db_session
-from core.data.models import Candle, Instrument, SessionFinalized
+from core.data.models import Candle, EquitySnapshot, Instrument, Position, SessionFinalized, Trade
 from core.data.validator import CandleData, CandleValidationError, CandleValidator
 from login.upstox_login import get_redis_client
 
@@ -224,6 +224,38 @@ class SessionFinalizer:
                 len(symbols_failed),
                 total_bars_persisted,
             )
+            # Record EOD EquitySnapshot (Item 7)
+            try:
+                with get_db_session() as sess:
+                    open_pos = sess.scalars(select(Position).where(Position.is_open)).all()
+                    unrealized_pnl = sum(float(p.unrealized_pnl) for p in open_pos)
+                    pos_realized_pnl = sum(float(p.realized_pnl) for p in open_pos)
+                    today_start = datetime.combine(target_date, time(0, 0, 0), tzinfo=IST)
+                    today_trades = sess.scalars(select(Trade).where(Trade.exit_ts >= today_start)).all()
+                    trades_pnl = sum(float(t.net_pnl) for t in today_trades)
+                    total_realized = pos_realized_pnl + trades_pnl
+                    daily_pnl = total_realized + unrealized_pnl
+                    base_equity = float(settings.START_CAPITAL_INR)
+                    current_equity = max(0.0, base_equity + daily_pnl)
+                    open_margin = sum(
+                        float(p.margin_used) if (p.margin_used and p.margin_used > 0)
+                        else (float(p.qty) * float(p.avg_entry_price) / max(1.0, float(p.leverage)))
+                        for p in open_pos
+                    )
+                    cash = max(0.0, current_equity - open_margin)
+                    eod_snap = EquitySnapshot(
+                        ts=datetime.now(timezone.utc),
+                        equity=round(current_equity, 2),
+                        cash=round(cash, 2),
+                        unrealized_pnl=round(unrealized_pnl, 2),
+                        realized_pnl=round(total_realized, 2),
+                        daily_pnl=round(daily_pnl, 2),
+                        is_frozen=False,
+                    )
+                    sess.add(eod_snap)
+                logger.info("SessionFinalizer: recorded EOD EquitySnapshot (equity=₹%.2f, daily_pnl=₹%.2f)", current_equity, daily_pnl)
+            except Exception as eod_snap_err:
+                logger.debug("SessionFinalizer: failed recording EOD EquitySnapshot: %s", eod_snap_err)
         except Exception as rec_err:
             logger.error("SessionFinalizer: failed recording SessionFinalized: %s", rec_err)
 

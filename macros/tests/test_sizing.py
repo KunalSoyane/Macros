@@ -268,3 +268,31 @@ class TestSizingProposal:
         )
         assert res.requested_qty == 5
         assert res.rejection_reason is None
+
+    def test_loss_reduces_sized_qty(self) -> None:
+        """Item 7: Test that an accumulated loss (reduced equity) reduces the sized qty."""
+        entry = 2429.20
+        sl = 2410.00
+        # 1. Base capital = 10,000 INR
+        base_res = size_proposal(
+            side="BUY",
+            entry_price=entry,
+            sl=sl,
+            equity=10000.0,
+            max_risk_pct=2.0,
+            product="equity_intraday",
+        )
+        assert base_res.requested_qty > 0
+
+        # 2. Capital after 1,500 INR loss = 8,500 INR
+        loss_res = size_proposal(
+            side="BUY",
+            entry_price=entry,
+            sl=sl,
+            equity=8500.0,
+            max_risk_pct=2.0,
+            product="equity_intraday",
+        )
+        assert loss_res.requested_qty > 0
+        assert loss_res.requested_qty < base_res.requested_qty
+        assert loss_res.risk_inr < base_res.risk_inr

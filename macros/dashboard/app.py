@@ -345,6 +345,7 @@ async def api_control_resume(
     if r:
         r.delete("macros:paused")
         r.delete("macros:kill_switch")
+        r.delete("macros:freeze:global")
     logger.info("Dashboard Control: Trading RESUMED by owner with step-up verification")
 
     if (
@@ -387,6 +388,7 @@ async def api_control_panic(
     if r:
         r.set("macros:kill_switch", "1")
         r.set("macros:paused", "1")
+        r.set("macros:freeze:global", "1")
         r.publish("macros:events", "PANIC_TRIGGERED")
     logger.critical("Dashboard Control: PANIC KILL SWITCH ACTIVATED by owner")
 

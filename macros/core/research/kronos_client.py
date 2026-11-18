@@ -44,8 +44,8 @@ class KronosClient:
 
     @property
     def is_healthy(self) -> bool:
-        """True if circuit breaker is closed and service has not repeatedly failed."""
-        return not self.is_circuit_open()
+        """True if circuit breaker is closed and there are no active consecutive failures."""
+        return not self.is_circuit_open() and self._consecutive_failures == 0
 
     def is_circuit_open(self) -> bool:
         """Check if circuit breaker is open (tripped)."""

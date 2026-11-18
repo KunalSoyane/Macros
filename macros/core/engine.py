@@ -34,7 +34,7 @@ from config import (
 from core.analysis.indicators import compute_snapshot
 from core.analysis.regime import RegimeClassifier
 from core.data.db import get_db_session
-from core.data.models import Candle, EquitySnapshot, Instrument, Position, ViabilityObservation
+from core.data.models import Candle, EquitySnapshot, Instrument, Position, Trade, ViabilityObservation
 from core.data.router import resolve_data_client
 from core.research.calendar import MacroCalendar
 from core.research.devils_advocate import DevilsAdvocateAgent
@@ -349,6 +349,45 @@ class TradingEngine:
             except Exception as r_err:
                 logger.debug("Could not dispatch Discord alert flag for candle failure: %s", r_err)
             return 0
+
+    def _record_equity_snapshot(self) -> EquitySnapshot | None:
+        """Record an EquitySnapshot row each cycle with current realized and unrealized PnL."""
+        try:
+            with get_db_session() as session:
+                open_pos_list = session.scalars(select(Position).where(Position.is_open)).all()
+                unrealized_pnl = sum(float(p.unrealized_pnl) for p in open_pos_list)
+                pos_realized_pnl = sum(float(p.realized_pnl) for p in open_pos_list)
+                now_ist = datetime.now(zoneinfo.ZoneInfo("Asia/Kolkata"))
+                today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+                today_trades = session.scalars(select(Trade).where(Trade.exit_ts >= today_start)).all()
+                trades_pnl = sum(float(t.net_pnl) for t in today_trades)
+                total_realized = pos_realized_pnl + trades_pnl
+                daily_pnl = total_realized + unrealized_pnl
+
+                base_equity = float(settings.START_CAPITAL_INR)
+                current_equity = max(0.0, base_equity + daily_pnl)
+
+                open_margin = sum(
+                    float(p.margin_used) if (p.margin_used and p.margin_used > 0)
+                    else (float(p.qty) * float(p.avg_entry_price) / max(1.0, float(p.leverage)))
+                    for p in open_pos_list
+                )
+                cash = max(0.0, current_equity - open_margin)
+
+                snap = EquitySnapshot(
+                    equity=round(current_equity, 2),
+                    cash=round(cash, 2),
+                    unrealized_pnl=round(unrealized_pnl, 2),
+                    realized_pnl=round(total_realized, 2),
+                    daily_pnl=round(daily_pnl, 2),
+                    is_frozen=False,
+                )
+                session.add(snap)
+                session.commit()
+                return snap
+        except Exception as exc:
+            logger.debug("Could not record EquitySnapshot: %s", exc)
+            return None
 
     def _get_current_equity(self) -> float:
         """Fetch latest equity snapshot from DB or fall back to START_CAPITAL_INR."""
@@ -712,7 +751,16 @@ class TradingEngine:
         logger.info("Active research corpus: %d live headlines available for LLM analysis.", len(live_news))
 
         # Step 2: Screen universe and generate technical indicator snapshots
-        current_equity = self._get_current_equity()
+        snap = self._record_equity_snapshot()
+        if snap and snap.equity:
+            current_equity = float(snap.equity)
+        else:
+            current_equity = self._get_current_equity()
+        if hasattr(self, "allocator") and self.allocator:
+            self.allocator.config.equity = current_equity
+        for strat in self.strategies:
+            if hasattr(strat, "equity"):
+                strat.equity = current_equity
         raw_proposals: list[Proposal] = []
         scanned_count = 0
         feed_failures = 0
@@ -1374,14 +1422,14 @@ class TradingEngine:
                         open_positions_used_margin += float(pos.margin_used)
                     else:
                         open_positions_used_margin += notional / max(1.0, float(pos.leverage))
-                current_equity = settings.START_CAPITAL_INR  # TODO P2b: read from DB equity snapshot
+                current_equity = self._get_current_equity()
                 available_cash = max(0.0, current_equity - open_positions_used_margin)
                 current_daily_pnl = sum(float(p.unrealized_pnl) for p in open_pos_list)
         except Exception:
             open_positions_count = 0
             open_positions_notional = 0.0
             open_positions_used_margin = 0.0
-            current_equity = settings.START_CAPITAL_INR
+            current_equity = self._get_current_equity()
             available_cash = settings.START_CAPITAL_INR
             current_daily_pnl = 0.0
 
