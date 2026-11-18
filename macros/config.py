@@ -124,7 +124,7 @@ class Settings(BaseSettings):
 
     # ── Redis ────────────────────────────────────────────────────────────────
     REDIS_URL: SecretStr = Field(
-        default=SecretStr("redis://:REDACTED_REDIS_PW@redis:6379/0"),
+        default=SecretStr("redis://redis:6379/0"),
         description="Redis connection string.",
     )
     REDIS_PASSWORD: SecretStr = Field(

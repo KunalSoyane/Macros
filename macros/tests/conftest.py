@@ -82,7 +82,7 @@ def is_postgres_available() -> bool:
 def is_redis_available() -> bool:
     try:
         from config import settings
-        url = settings.REDIS_URL.get_secret_value() or "redis://:REDACTED_REDIS_PW@redis:6379/0"
+        url = settings.REDIS_URL.get_secret_value() or "redis://redis:6379/0"
         r = redis.from_url(url, socket_timeout=1, socket_connect_timeout=1)
         r.ping()
         return True
