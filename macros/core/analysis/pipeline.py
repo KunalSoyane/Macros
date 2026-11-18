@@ -83,7 +83,6 @@ class AnalysisPipeline:
         self._regime_classifier = RegimeClassifier()
         self._sector_ranker = SectorRanker()
         self._screener = SymbolScreener(
-            top_n=settings.SCAN_TOP_N,
             stale_threshold_bars=2,
             interval_seconds=settings.CYCLE_SECONDS,
         )

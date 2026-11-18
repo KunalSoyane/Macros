@@ -4,7 +4,6 @@ Unit tests for Phase 2 fixes:
 1. ORB stop cap (N x 5m ATR) rejection
 2. Session scoping (VWAP and OR session-only; skip OR on sessions not opening at 09:15)
 3. refresh_strategies_from_db honoring _STRATEGY_ENABLE_FLAGS
-4. Universe filtering honoring SCAN_TOP_N and MIN_AVG_TRADED_VALUE_INR
 """
 
 from __future__ import annotations
@@ -182,15 +181,4 @@ class TestStrategyRefreshHonorsFlags:
         assert "vwap_pullback" in names
         assert "mean_reversion" in names
 
-
-class TestUniverseFiltering:
-    """Tests for Phase 2 Item 8: Universe respects SCAN_TOP_N and MIN_AVG_TRADED_VALUE_INR."""
-
-    def test_build_universe_applies_scan_top_n(self):
-        """Scanning universe respects SCAN_TOP_N."""
-        dummy_instruments = [{"symbol": f"SYM_{i}", "segment": "EQUITY", "sector": "TECH", "price": 100.0} for i in range(50)]
-        universe = build_universe(dummy_instruments)
-        top_n = 10
-        shortlisted = universe[:top_n]
-        assert len(shortlisted) == 10
 

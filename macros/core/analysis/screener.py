@@ -70,7 +70,6 @@ class SymbolScreener:
     Screens a candidate list of symbols, returning an affordable shortlist.
 
     Args:
-        top_n:                    max shortlist size (from settings.SCAN_TOP_N)
         stale_threshold_bars:     number of missed bars before a symbol is
                                   considered stale (default 2 — see Phase doc)
         interval_seconds:         candle interval in seconds (default 300 = 5m)
@@ -78,11 +77,9 @@ class SymbolScreener:
 
     def __init__(
         self,
-        top_n: int = 10,
         stale_threshold_bars: int = 2,
         interval_seconds: int = 300,
     ) -> None:
-        self.top_n = top_n
         self.stale_threshold_bars = stale_threshold_bars
         self.interval_seconds = interval_seconds
 
@@ -182,9 +179,8 @@ class SymbolScreener:
                 )
             )
 
-        # Sort by score descending, trim to top_n
+        # Sort by score descending; full equity list — no arbitrary truncation
         shortlist.sort(key=lambda s: s.score, reverse=True)
-        shortlist = shortlist[: self.top_n]
 
         logger.info(
             "Screener: sector=%r shortlist=%d rejected=%d",
