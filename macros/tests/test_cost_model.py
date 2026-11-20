@@ -154,14 +154,17 @@ class TestGenericCostGate:
 
     def test_crypto_fees_unset_vetoed(self) -> None:
         """Unconfigured crypto profile vetoes proposal with crypto_fees_unset."""
-        res = evaluate_cost_gate(
-            entry_price=50000.0,
-            sl_price=49000.0,
-            tp_price=52000.0,
-            qty=1,
-            product_profile="crypto",
-            win_rate=0.50,
-            max_cost_r=0.25,
-        )
+        from unittest.mock import patch
+        # Patch is_crypto_fee_configured so the test is env-independent
+        with patch("exec.fees.is_crypto_fee_configured", return_value=False):
+            res = evaluate_cost_gate(
+                entry_price=50000.0,
+                sl_price=49000.0,
+                tp_price=52000.0,
+                qty=1,
+                product_profile="crypto",
+                win_rate=0.50,
+                max_cost_r=0.25,
+            )
         assert res.passed is False
         assert res.reject_reason == "crypto_fees_unset"

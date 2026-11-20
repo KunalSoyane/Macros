@@ -360,7 +360,10 @@ class TestCoreKronosClient:
 
     def test_kronos_failed_call_cannot_be_both_healthy_and_true(self) -> None:
         """Item 7: Fix & verify that a failed HTTP call cannot yield result=True with is_healthy=True."""
-        client = KronosClient(service_url="http://invalid-kronos-host:9999", timeout_seconds=0.1)
+        # enabled=True overrides settings.KRONOS_ENABLED (which may be False in test env)
+        # failure_threshold=1 so a single HTTP failure trips is_healthy=False immediately
+        client = KronosClient(service_url="http://invalid-kronos-host:9999", timeout_seconds=0.1, enabled=True)
+        client.failure_threshold = 1
         assert client.is_healthy is True
 
         # When remote HTTP fails without fallback, result is None and is_healthy is False

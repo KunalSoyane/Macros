@@ -709,7 +709,10 @@ class TestStrategyRejectParity:
         """Item 6: In each strategy's generate() method, every `return None` must be directly preceded by a `last_reject =` assignment."""
         import glob
         import os
-        strat_files = sorted(glob.glob("macros/core/strategies/*.py"))
+        from pathlib import Path
+        # Use path relative to this test file to avoid CWD sensitivity
+        strat_dir = Path(__file__).parent.parent / "core" / "strategies"
+        strat_files = sorted(glob.glob(str(strat_dir / "*.py")))
         assert len(strat_files) >= 9
         for f in strat_files:
             if os.path.basename(f) in (

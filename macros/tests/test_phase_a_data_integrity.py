@@ -81,16 +81,22 @@ def test_failed_fetch_triggers_freeze_and_alert() -> None:
         engine = TradingEngine()
         result = engine.run_cycle()
 
-        assert result["status"] in ("FAILED", "SKIPPED")
-        assert "failed" in result["reason"].lower() or "offline" in result["reason"].lower()
+        # Phase 3f item 2: restored to strict assertions (weakened in 24a170e, restored now)
+        assert result["status"] == "FAILED"
+        assert "Over 50% of symbols failed" in result["reason"]
 
-        # Assert Redis freeze key was set
-        assert fake_redis.set.call_count >= 1
+        # Assert Redis freeze key was set for data_feed
+        set_calls = [str(c) for c in fake_redis.set.call_args_list]
+        assert any("macros:freeze:data_feed" in c for c in set_calls), (
+            f"Expected macros:freeze:data_feed key set, got: {set_calls}"
+        )
 
-        # Assert Discord alert was dispatched
+        # Assert Discord alert was dispatched with exact title
         mock_alert.assert_called_once()
         alert_args = mock_alert.call_args[1]
-        assert "Data Feed" in alert_args["title"]
+        assert alert_args["title"] == "🚨 Data Feed / Snapshot Failure — Trading Frozen", (
+            f"Wrong title: {alert_args.get('title')}"
+        )
 
 
 def test_resampling_boundary_alignment() -> None:

@@ -248,6 +248,7 @@ class TestShrinkBeforeBlock:
             max_risk_amount=20.0,
             available_capital=1000.0,
             lot_size=1,
+            slippage_pct=0.0,  # pin to zero; env COINDCX_SLIPPAGE_PCT must not leak into equity test
         )
         assert verdict == "SHRUNK"
         assert qty == 4
