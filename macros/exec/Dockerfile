@@ -12,7 +12,6 @@ COPY risk_guard/ ./risk_guard/
 COPY core/ ./core/
 COPY login/ ./login/
 COPY utils/ ./utils/
-COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/
 COPY config.py ./
 

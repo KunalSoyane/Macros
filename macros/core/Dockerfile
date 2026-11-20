@@ -16,7 +16,6 @@ COPY risk_guard/ ./risk_guard/
 COPY exec/ ./exec/
 COPY kronos/ ./kronos/
 COPY utils/ ./utils/
-COPY scripts/ ./scripts/
 COPY alembic.ini ./
 COPY migrations/ ./migrations/
 COPY config.py ./

@@ -769,6 +769,7 @@ class TradingEngine:
         raw_proposals: list[Proposal] = []
         scanned_count = 0
         feed_failures = 0
+        snapshot_failures = 0
         first_failed_sym: str | None = None
         # Kronos per-symbol signals accumulated during this cycle; applied after LLM enrichment
         kronos_signals: dict[str, dict | None] = {}
@@ -1102,6 +1103,9 @@ class TradingEngine:
                     session_opens_at_0915=session_opens_at_0915 if not is_crypto else True,
                 )
             except Exception as snap_err:
+                snapshot_failures += 1
+                if first_failed_sym is None:
+                    first_failed_sym = sym
                 logger.warning(
                     "compute_snapshot failed for %s: %s — skipping symbol",
                     sym,
@@ -1220,41 +1224,53 @@ class TradingEngine:
                 rej_summary,
             )
 
-        # Feed health evaluation across scanned universe (Step 5/6)
-        fail_ratio = (feed_failures / scanned_count) if scanned_count > 0 else 0.0
-        if scanned_count > 0 and fail_ratio >= getattr(settings, "DATA_FEED_FAIL_RATIO", 0.50):
+        # Step 5/6: Symbol health evaluation across scanned universe (data fetch or compute_snapshot)
+        failed_symbol_count = feed_failures + snapshot_failures
+        fail_ratio = (failed_symbol_count / scanned_count) if scanned_count > 0 else 0.0
+        if scanned_count > 0 and fail_ratio > 0.50:
             first_fail = first_failed_sym or "UNIVERSE"
-            freeze_reason = f"Market data feed offline / empty for {first_fail}"
+            freeze_reason = (
+                f"Over 50% of symbols failed data fetch or compute_snapshot "
+                f"({failed_symbol_count}/{scanned_count} = {fail_ratio*100:.1f}%) [first_fail={first_fail}]"
+            )
             logger.error(
-                "🚨 Feed failure ratio %.1f%% >= %.1f%% — setting freeze: %s",
-                fail_ratio * 100, getattr(settings, "DATA_FEED_FAIL_RATIO", 0.50) * 100, freeze_reason,
+                "🚨 %s — marking cycle FAILED",
+                freeze_reason,
             )
             try:
-                self.r.set("macros:freeze:data_feed", freeze_reason, ex=1800)
-                self.r.set("macros:data_feed:healthy_streak", "0")
+                if self.r:
+                    self.r.incr("macros:health:core:consecutive_failures")
+                    self.r.set("macros:freeze:data_feed", freeze_reason, ex=1800)
+                    self.r.set("macros:data_feed:healthy_streak", "0")
             except Exception as r_err:
-                logger.debug("Failed setting Redis freeze flag: %s", r_err)
+                logger.debug("Failed updating Redis failure counters: %s", r_err)
             try:
                 self.alerter.send_alert(
-                    title="🚨 Market Data Feed Failure — Trading Frozen",
+                    title="🚨 Data Feed / Snapshot Failure — Trading Frozen",
                     description=(
-                        f"Autonomous decision cycle skipped: market data feed returned empty for **{first_fail}** in **{settings.MACROS_ENV}** mode.\n"
+                        f"Autonomous decision cycle FAILED: {failed_symbol_count}/{scanned_count} symbols "
+                        f"failed data fetch or indicator snapshot in **{settings.MACROS_ENV}** mode.\n"
                         f"Trading entries are frozen."
                     ),
                     color=0xE74C3C,
                 )
             except Exception as a_err:
-                logger.debug("Failed dispatching data feed alert: %s", a_err)
+                logger.debug("Failed dispatching failure alert: %s", a_err)
 
             return {
                 "cycle_id": cycle_id,
-                "status": "SKIPPED",
+                "status": "FAILED",
                 "reason": freeze_reason,
-                "raw_proposals_count": 0,
-                "executed_trades_count": 0,
+                "proposals_generated": 0,
+                "proposals_enriched": 0,
+                "proposals_selected": 0,
+                "orders_approved": 0,
+                "duration_sec": round(time.time() - cycle_start, 3),
             }
-        elif feed_failures == 0 and scanned_count > 0:
+        elif failed_symbol_count == 0 and scanned_count > 0:
             try:
+                if self.r:
+                    self.r.set("macros:health:core:consecutive_failures", "0")
                 streak = int(self.r.incr("macros:data_feed:healthy_streak"))
                 if streak >= getattr(settings, "DATA_FEED_HEALTHY_CYCLES_TO_CLEAR", 2):
                     if self.r.exists("macros:freeze:data_feed"):
