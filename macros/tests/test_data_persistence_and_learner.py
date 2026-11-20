@@ -58,15 +58,50 @@ def redis_client():
     return get_redis_client()
 
 
-# ─── 1. Idempotent Persistence Test ──────────────────────────────────────────
-def test_idempotent_candle_persistence():
+# ─── 1. Idempotent Persistence Test (Real-DB Integration, No Mocks) ─────────
+def test_idempotent_candle_persistence_db(db_session):
+    """
+    Real-DB integration test: Re-running candle persistence for identical timestamps inserts 0 duplicate rows.
+    Executes real PostgreSQL ON CONFLICT DO NOTHING clause without any mocks.
+    """
+    sym = f"IDEM_{uuid.uuid4().hex[:6].upper()}"
+    inst = Instrument(symbol=sym, exchange="NSE", segment="EQUITY", lot_size=1, tick_size=0.05, is_active=True)
+    db_session.add(inst)
+    db_session.commit()
+
+    ts1 = datetime(2026, 11, 5, 9, 15, tzinfo=timezone.utc)
+    c1 = Candle(instrument_id=inst.id, ts=ts1, open=100.0, high=105.0, low=99.0, close=102.0, volume=1000.0, interval="1m", source="upstox_live")
+    db_session.add(c1)
+    db_session.commit()
+
+    # Attempt to insert identical row using ON CONFLICT DO NOTHING
+    from sqlalchemy.dialects.postgresql import insert
+    stmt = insert(Candle).values([{
+        "instrument_id": inst.id,
+        "ts": ts1,
+        "open": 100.0,
+        "high": 105.0,
+        "low": 99.0,
+        "close": 102.0,
+        "volume": 1000.0,
+        "interval": "1m",
+        "source": "upstox_live",
+    }]).on_conflict_do_nothing(constraint="uq_candle_instrument_ts_interval")
+
+    db_session.execute(stmt)
+    db_session.commit()
+
+    count = db_session.query(Candle).filter(Candle.instrument_id == inst.id).count()
+    assert count == 1, "Duplicate candle was incorrectly inserted into PostgreSQL"
+
+
+# ─── 1b. Application-Level HWM Idempotency Guard ─────────────────────────────
+def test_idempotent_candle_persistence_hwm():
     """
     Re-running _persist_completed_1m_candles with the same bars inserts 0 on second call.
 
     Behavioural: the high-water mark (HWM) is advanced after the first insertion.
     A second call with the same bars returns 0 because all bars are ≤ HWM.
-    This tests the application-level idempotency guard rather than the PG dialect
-    ON CONFLICT clause (which is verified by the DB schema migration test suite).
     """
     sym = f"IDEM_{uuid.uuid4().hex[:6].upper()}"
     ts1 = datetime(2026, 11, 5, 9, 15, tzinfo=timezone.utc)

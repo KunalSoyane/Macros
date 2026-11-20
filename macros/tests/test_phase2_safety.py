@@ -276,12 +276,16 @@ class TestCoreCannotAccessSigningKey:
     """Security Gate 2: macros-core container does not hold RISK_SIGNING_KEY."""
 
     def test_core_env_variable_absent_in_container(self) -> None:
-        """Query running macros-core container environment to ensure RISK_SIGNING_KEY is omitted."""
+        """Query running macros-core container environment to ensure RISK_SIGNING_KEY is omitted and strategy flags are present."""
         try:
             cmd = ["docker", "exec", "macros-macros-core-1", "env"]
             output = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
             assert "RISK_SIGNING_KEY" not in output, (
                 "CRITICAL SECURITY VIOLATION: RISK_SIGNING_KEY leaked into macros-core container environment!"
             )
+            # Item 2: Confirm core gets MACROS_ENV=paper and strategy flags
+            assert "MACROS_ENV=paper" in output, "MACROS_ENV=paper not set in macros-core"
+            assert "STRATEGY_ORB_ENABLED=false" in output, "STRATEGY_ORB_ENABLED=false missing in macros-core env"
+            assert "STRATEGY_VWAP_PULLBACK_ENABLED=true" in output, "STRATEGY_VWAP_PULLBACK_ENABLED=true missing in macros-core env"
         except (subprocess.CalledProcessError, FileNotFoundError):
             pytest.skip("Docker container macros-macros-core-1 not accessible for direct env inspection.")

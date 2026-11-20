@@ -654,9 +654,59 @@ class TestFeeModel:
 # ─── 9. Strategy Reject Counter Parity (Item 9) ──────────────────────────────
 
 class TestStrategyRejectParity:
-    def test_return_none_equals_last_reject_assignments(self) -> None:
-        """Item 9: In each strategy's generate() method, count(return None) must equal count(last_reject assignments)."""
+    @staticmethod
+    def _find_unpreceded_returns(code: str) -> list[tuple[int, str]]:
+        """
+        Parse AST and return list of (lineno, error_msg) where a `return None` in generate()
+        is NOT directly preceded in its block by a last_reject assignment.
+        """
         import ast
+        tree = ast.parse(code)
+        violations = []
+
+        class PrecedingRejectVisitor(ast.NodeVisitor):
+            def generic_visit(self, node: ast.AST) -> None:
+                for field, val in ast.iter_fields(node):
+                    if isinstance(val, list):
+                        for i, item in enumerate(val):
+                            if isinstance(item, ast.Return):
+                                is_none = (
+                                    item.value is None
+                                    or (isinstance(item.value, ast.Constant) and item.value.value is None)
+                                )
+                                if is_none:
+                                    if i == 0:
+                                        violations.append((item.lineno, "First stmt in block, no preceding last_reject assignment"))
+                                    else:
+                                        prev = val[i - 1]
+                                        is_assign = False
+                                        if isinstance(prev, ast.Assign):
+                                            for t in prev.targets:
+                                                if (isinstance(t, ast.Attribute) and t.attr == "last_reject") or (
+                                                    isinstance(t, ast.Name) and t.id == "last_reject"
+                                                ):
+                                                    is_assign = True
+                                        elif isinstance(prev, ast.AnnAssign):
+                                            t = prev.target
+                                            if (isinstance(t, ast.Attribute) and t.attr == "last_reject") or (
+                                                isinstance(t, ast.Name) and t.id == "last_reject"
+                                            ):
+                                                is_assign = True
+                                        if not is_assign:
+                                            violations.append((item.lineno, f"Preceding stmt is {type(prev).__name__}, not last_reject assignment"))
+                            else:
+                                self.visit(item)
+                    elif isinstance(val, ast.AST):
+                        self.visit(val)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "generate":
+                visitor = PrecedingRejectVisitor()
+                visitor.visit(node)
+        return violations
+
+    def test_return_none_directly_preceded_by_last_reject(self) -> None:
+        """Item 6: In each strategy's generate() method, every `return None` must be directly preceded by a `last_reject =` assignment."""
         import glob
         import os
         strat_files = sorted(glob.glob("macros/core/strategies/*.py"))
@@ -668,23 +718,22 @@ class TestStrategyRejectParity:
             ):
                 continue
             content = open(f, encoding="utf-8").read()
-            tree = ast.parse(content)
-            found_generate = False
-            for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and node.name == "generate":
-                    found_generate = True
-                    ret_none = 0
-                    reason_assigns = 0
-                    for child in ast.walk(node):
-                        if isinstance(child, ast.Return):
-                            if child.value is None or (isinstance(child.value, ast.Constant) and child.value.value is None):
-                                ret_none += 1
-                        elif isinstance(child, ast.Assign):
-                            for target in child.targets:
-                                if (isinstance(target, ast.Attribute) and target.attr == "last_reject") or (isinstance(target, ast.Name) and target.id == "last_reject"):
-                                    if not (isinstance(child.value, ast.Constant) and child.value.value is None):
-                                        reason_assigns += 1
-                    assert ret_none == reason_assigns, (
-                        f"{os.path.basename(f)} mismatch: return None={ret_none} vs last_reject assignments={reason_assigns}"
-                    )
-            assert found_generate, f"{os.path.basename(f)} missing generate() method"
+            violations = self._find_unpreceded_returns(content)
+            assert not violations, (
+                f"{os.path.basename(f)} has return None not directly preceded by last_reject assignment: {violations}"
+            )
+
+    def test_mutated_strategy_fails_preceding_reject_check(self) -> None:
+        """Item 6: Verify the AST checker correctly fails on a mutated strategy missing a preceding last_reject assignment."""
+        mutated_code = """
+class MutatedStrategy:
+    def generate(self, symbol, snapshot, regime):
+        self.last_reject = None
+        if snapshot.atr_14 <= 0:
+            return None  # VIOLATION: no preceding last_reject assignment!
+        self.last_reject = "valid_rejection"
+        return None  # Compliant
+"""
+        violations = self._find_unpreceded_returns(mutated_code)
+        assert len(violations) == 1, f"Expected 1 violation on mutated code, got: {violations}"
+        assert violations[0][0] == 6, f"Expected violation at line 6, got line {violations[0][0]}"

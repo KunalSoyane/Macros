@@ -211,10 +211,14 @@ class TradingEngine:
         # Kronos ML signal client (non-fatal; returns None when disabled or on failure)
         from core.research.kronos_client import KronosClient
         self.kronos_client: KronosClient = KronosClient()
+        _k_breaker = "OPEN" if self.kronos_client.is_circuit_open() else "CLOSED"
+        _k_infl = getattr(settings, "KRONOS_SCORE_INFLUENCE_CAP", 0.15) if (self.kronos_client.is_enabled and not self.kronos_client.is_circuit_open()) else 0.0
         logger.info(
-            "Kronos ML signal: %s (service_url=%s)",
+            "Kronos ML signal: %s (service_url=%s, breaker_state=%s, influence=%.2f)",
             "ENABLED" if self.kronos_client.is_enabled else "DISABLED",
             self.kronos_client.service_url,
+            _k_breaker,
+            _k_infl,
         )
         # Step 0c: purge any contaminated crypto candle keys from Redis (once per process start).
         self._purge_contaminated_crypto_candles()
@@ -769,6 +773,25 @@ class TradingEngine:
         # Kronos per-symbol signals accumulated during this cycle; applied after LLM enrichment
         kronos_signals: dict[str, dict | None] = {}
 
+        # Item 7: Kronos per-cycle status log
+        kron_breaker = "OPEN" if self.kronos_client.is_circuit_open() else "CLOSED"
+        kron_infl = getattr(settings, "KRONOS_SCORE_INFLUENCE_CAP", 0.15) if (self.kronos_client.is_enabled and not self.kronos_client.is_circuit_open()) else 0.0
+        logger.info(
+            "🧠 Kronos Cycle Status: status=%s, service_url=%s, breaker=%s, influence=%.2f",
+            "ENABLED" if self.kronos_client.is_enabled else "DISABLED",
+            self.kronos_client.service_url,
+            kron_breaker,
+            kron_infl,
+        )
+
+        # Item 3: Fee-gate cycle stats tracked separately from strategy stats
+        fee_gate_stats: dict[str, Any] = {
+            "evaluated": 0,
+            "passed": 0,
+            "rejected": 0,
+            "rejections": {},
+        }
+
         # Step 0.g: Full 54-symbol universe scanned without arbitrary truncation
         universe_candidates = build_universe(DEFAULT_ACTIVE_INSTRUMENTS)
 
@@ -806,6 +829,19 @@ class TradingEngine:
                 continue
 
             scanned_count += 1
+
+            # Initialise per-symbol intraday feature variables to safe defaults.
+            # These are set properly in the equity branch; crypto and dev branches
+            # may not reach that code, so guard against UnboundLocalError.
+            today_highs = today_lows = today_closes = today_volumes = today_opens = None
+            prior_close: float | None = None
+            session_opens_at_0915: bool = False
+            daily_h: list | None = None
+            daily_l: list | None = None
+            daily_c: list | None = None
+            tf: str = getattr(settings, "TIMEFRAME_DEFAULT", "5m")
+            candle_series: list = []
+            prop_source: str = "unknown"
 
             if settings.MACROS_ENV == "dev":
                 candle_series = self.generate_candles_if_needed(sym, base_p)
@@ -1087,7 +1123,12 @@ class TradingEngine:
                 fee_viability_k=getattr(settings, "FEE_VIABILITY_K", 1.0),
                 product=product_type,
             )
+            fee_gate_stats["evaluated"] += 1
             if not viab_res.viable:
+                fee_gate_stats["rejected"] += 1
+                rej_branch = viab_res.size_result.branch or "unviable"
+                fee_gate_stats["rejections"][rej_branch] = fee_gate_stats["rejections"].get(rej_branch, 0) + 1
+
                 _today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 _rej_key = f"macros:logged:rejection:{sym}:{_today_str}"
                 try:
@@ -1115,14 +1156,9 @@ class TradingEngine:
                     fee_R=viab_res.size_result.fee_R,
                     reject_reason="fee_viability_gate",
                 )
-                for strat in self.strategies:
-                    stats = strategy_stats.setdefault(
-                        strat.name,
-                        {"evaluated": 0, "proposals": 0, "errors": 0, "rejections": {}},
-                    )
-                    stats["evaluated"] += 1
-                    stats["rejections"]["fee_viability_gate"] = stats["rejections"].get("fee_viability_gate", 0) + 1
                 continue
+
+            fee_gate_stats["passed"] += 1
 
             # Run strategies
             for strat in self.strategies:
@@ -1160,6 +1196,16 @@ class TradingEngine:
                 except Exception as strat_err:
                     stats["errors"] += 1
                     logger.warning("Strategy %s error on %s: %s", strat.name, sym, strat_err, exc_info=True)
+
+        # Item 3: Log fee-gate cycle stats separately from strategy stats
+        fee_rej_details = ", ".join(f"{k}:{v}" for k, v in fee_gate_stats["rejections"].items()) if fee_gate_stats["rejections"] else "none"
+        logger.info(
+            "📊 Fee-Gate Cycle Stats: evaluated=%d, passed=%d, rejected=%d, details={%s}",
+            fee_gate_stats["evaluated"],
+            fee_gate_stats["passed"],
+            fee_gate_stats["rejected"],
+            fee_rej_details,
+        )
 
         # Phase 3 Item 1: Log one line per strategy per cycle
         for strat_name, s_data in strategy_stats.items():

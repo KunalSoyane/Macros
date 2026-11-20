@@ -358,6 +358,17 @@ class TestCoreKronosClient:
         assert pred is None
         assert (time.time() - t0) < 0.05
 
+    def test_kronos_failed_call_cannot_be_both_healthy_and_true(self) -> None:
+        """Item 7: Fix & verify that a failed HTTP call cannot yield result=True with is_healthy=True."""
+        client = KronosClient(service_url="http://invalid-kronos-host:9999", timeout_seconds=0.1)
+        assert client.is_healthy is True
+
+        # When remote HTTP fails without fallback, result is None and is_healthy is False
+        pred = client.get_prediction("INFY", "c1", candles=[], fallback_in_process=False)
+        assert pred is None, "Failed remote call without fallback must return None, not True/truthy"
+        assert client.is_healthy is False, "After failed call, is_healthy must be False"
+        assert client._consecutive_failures == 1
+
 
 # ─── 7. Dashboard API Endpoints Integration ────────────────────────────────────
 
