@@ -24,6 +24,19 @@ logger = logging.getLogger(__name__)
 
 KILLSWITCH_REDIS_KEY = "macros:freeze:kill_switch"
 
+KILL_SWITCH_KEYS = (
+    "macros:freeze:kill_switch",
+    "freeze:kill_switch",
+    "macros:kill_switch",
+    "kill_switch",
+    "macros:kill_switch:active",
+    "kill_switch:active",
+    "macros:freeze:global",
+    "freeze:global",
+    "macros:paused",
+    "paused",
+)
+
 
 class KillSwitchMonitor:
     """Monitors capital thresholds and activates trading freezes."""
@@ -44,14 +57,11 @@ class KillSwitchMonitor:
 
     def is_frozen(self) -> Tuple[bool, str | None]:
         """Check if trading entries are currently frozen in Redis."""
-        freeze_val = (
-            self.r.get(KILLSWITCH_REDIS_KEY)
-            or self.r.get("macros:kill_switch")
-            or self.r.get("macros:freeze:global")
-            or self.r.get("macros:paused")
-        )
-        if freeze_val:
-            return True, str(freeze_val)
+        for key in KILL_SWITCH_KEYS:
+            val = self.r.get(key)
+            if val:
+                val_str = val.decode("utf-8", errors="replace") if isinstance(val, bytes) else str(val)
+                return True, f"{key}={val_str}"
         return False, None
 
     def trigger_freeze(self, reason: str, equity: float, daily_pnl: float) -> None:

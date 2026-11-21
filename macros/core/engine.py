@@ -1298,9 +1298,17 @@ class TradingEngine:
         kill_switch = (
             self.r.get(LOSS_LIMIT_FREEZE_KEY)
             or self.r.get("macros:kill_switch")
+            or self.r.get("kill_switch")
+            or self.r.get("macros:kill_switch:active")
+            or self.r.get("kill_switch:active")
             or self.r.get("macros:paused")
+            or self.r.get("paused")
+            or self.r.get("freeze:kill_switch")
         )
-        global_freeze = self.r.get(GLOBAL_FREEZE_KEY)
+        global_freeze = (
+            self.r.get(GLOBAL_FREEZE_KEY)
+            or self.r.get("freeze:global")
+        )
         ip_freeze = self.r.get("macros:freeze:ip_mismatch")
         if ip_freeze:
             if getattr(settings, "MACROS_ENV", "paper") == "paper":

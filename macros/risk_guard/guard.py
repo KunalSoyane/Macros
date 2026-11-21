@@ -207,6 +207,40 @@ class RiskGuard:
             )
             return decision, None
 
+        # ── 4a. Daily Trades Limit Check ──────────────────────────────────────
+        current_daily_trades = int(proposal.get("current_daily_trades", 0))
+        try:
+            self.caps.check_daily_trades_limit(current_daily_trades)
+        except CapBreachError as exc:
+            decision = self._record_decision(
+                proposal_id=proposal_id,
+                symbol=symbol,
+                strategy=strategy,
+                verdict="REJECTED",
+                requested_qty=requested_qty,
+                approved_qty=0,
+                reason=str(exc),
+            )
+            return decision, None
+
+        # ── 4a2. Sector Budget Check ──────────────────────────────────────────
+        sector_risk = float(proposal.get("sector_risk", 0.0))
+        if sector_risk > 0 or proposal.get("check_sector_budget"):
+            trade_risk = self.caps.calculate_trade_risk(requested_qty, price, sl)
+            try:
+                self.caps.check_sector_risk_budget(sector_risk, trade_risk, current_equity)
+            except CapBreachError as exc:
+                decision = self._record_decision(
+                    proposal_id=proposal_id,
+                    symbol=symbol,
+                    strategy=strategy,
+                    verdict="REJECTED",
+                    requested_qty=requested_qty,
+                    approved_qty=0,
+                    reason=str(exc),
+                )
+                return decision, None
+
         # ── 4b. Account-Wide Exposure Check (P2) ─────────────────────────────
         # Margin constraint:  Σ(notional_i / leverage_i)  ≤ equity
         # Gross leverage:     Σ(notional_i)               ≤ MAX_LEVERAGE × equity

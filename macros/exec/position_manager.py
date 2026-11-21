@@ -413,7 +413,7 @@ class PositionManager:
             sq_time = dt_time(15, 20)
         is_eod_panic = now_ist.time() >= sq_time
         manual_panic_flag = os.path.exists(PANIC_FLAG)
-        redis_killswitch_active = bool(self.r.get(KILLSWITCH_REDIS_KEY))
+        redis_killswitch_active, ks_reason = self.killswitch.is_frozen()
         manual_panic = manual_panic_flag or redis_killswitch_active
         today_date = now_ist.strftime("%d/%m/%Y")
 
