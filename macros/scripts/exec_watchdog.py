@@ -72,6 +72,20 @@ def check_exec_heartbeat(redis_client=None, alerter=None, max_age_sec: int = 120
 
 
 if __name__ == "__main__":
-    healthy, status_msg = check_exec_heartbeat()
-    print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}")
-    sys.exit(0 if healthy else 1)
+    import argparse
+    parser = argparse.ArgumentParser(description="Watchdog for macros-exec heartbeat")
+    parser.add_argument("--loop", action="store_true", help="Run continuously in a loop")
+    parser.add_argument("--interval", type=int, default=30, help="Check interval in seconds")
+    parser.add_argument("--max-age", type=int, default=120, help="Heartbeat max age in seconds")
+    args = parser.parse_args()
+
+    if args.loop:
+        print(f"Starting macros-exec watchdog daemon (interval={args.interval}s, max_age={args.max_age}s)...")
+        while True:
+            healthy, status_msg = check_exec_heartbeat(max_age_sec=args.max_age)
+            print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}")
+            time.sleep(args.interval)
+    else:
+        healthy, status_msg = check_exec_heartbeat(max_age_sec=args.max_age)
+        print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}")
+        sys.exit(0 if healthy else 1)

@@ -526,3 +526,33 @@ class UpstoxLiveBroker:
         except Exception:
             return float(proposed_sl), float(proposed_tp)
 
+    def check_exit_order_idempotency(self, position_id: int, symbol: str) -> dict[str, Any] | None:
+        """
+        Query Upstox order book (/v2/order/retrieve-all) to check if an exit order with matching
+        tag or symbol was already accepted by broker during a previous timed-out request.
+        Returns dict with accepted=True, order_id, fill_price if found; else None.
+        """
+        try:
+            token = self._get_access_token()
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            url = f"{UPSTOX_V2_BASE_URL}/order/retrieve-all"
+            with httpx.Client(timeout=self.poll_timeout_sec) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    orders = resp.json().get("data", [])
+                    if isinstance(orders, list):
+                        for ord_entry in orders:
+                            sym = ord_entry.get("trading_symbol") or ord_entry.get("symbol")
+                            tag = str(ord_entry.get("tag", ""))
+                            status = str(ord_entry.get("status", "")).lower()
+                            if sym == symbol and (tag.startswith("exit_") or "exit" in tag) and status in ("complete", "open", "trigger pending"):
+                                return {
+                                    "accepted": True,
+                                    "order_id": ord_entry.get("order_id"),
+                                    "fill_price": float(ord_entry.get("average_price", 0.0) or 0.0),
+                                    "status": status,
+                                }
+        except Exception as exc:
+            logger.debug("Upstox order retrieval idempotency check failed: %s", exc)
+        return None
+

@@ -305,8 +305,8 @@ class Settings(BaseSettings):
         description="Action when quote is stale and REST fallback fails: 'HOLD' or 'EXIT_MARKET'.",
     )
     KILLSWITCH_ACTION: str = Field(
-        default="FLATTEN",
-        description="Position monitor action on kill-switch activation: 'FLATTEN' (force close) or 'MONITOR' (continue SL/TP).",
+        default="MONITOR",
+        description="Position monitor action on kill-switch activation: 'MONITOR' (continue SL/TP) or 'FLATTEN' (force close).",
     )
 
     # Screener & Universe

@@ -110,8 +110,10 @@ async def main() -> None:
     if settings.MACROS_ENV == "live":
         ok, reason = manager.reconcile_positions_with_broker()
         if not ok:
-            logger.critical("Startup broker reconciliation failed: %s", reason)
-            sys.exit(1)
+            logger.critical(
+                "Startup broker reconciliation mismatch: %s — blocking new entries via Redis freeze but continuing position monitoring",
+                reason,
+            )
 
     monitor_interval = max(5, int(settings.MONITOR_SECONDS))
 

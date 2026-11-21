@@ -462,7 +462,7 @@ class PositionManager:
 
         manual_panic_flag = os.path.exists(PANIC_FLAG)
         redis_killswitch_active, ks_reason = self.killswitch.is_frozen()
-        ks_action = getattr(settings, "KILLSWITCH_ACTION", "FLATTEN").upper()
+        ks_action = getattr(settings, "KILLSWITCH_ACTION", "MONITOR").upper()
         if redis_killswitch_active and ks_action == "MONITOR":
             # Under MONITOR policy, keep monitoring SL/TP stops without forced liquidation
             manual_panic = manual_panic_flag
