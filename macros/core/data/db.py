@@ -89,6 +89,11 @@ def _run_migrations(eng: Engine) -> None:
         ALTER TABLE proposal_enrichments
             ADD COLUMN IF NOT EXISTS kronos_signal JSONB;
         """,
+        # Phase 4b: real opened_at timestamp for Position model
+        """
+        ALTER TABLE positions
+            ADD COLUMN IF NOT EXISTS opened_at TIMESTAMP WITH TIME ZONE DEFAULT now();
+        """,
     ]
     with eng.begin() as conn:
         for stmt in migrations:

@@ -22,7 +22,9 @@ async def test_orchestrator_cooldown_blocks_run():
         mock_sess.execute.return_value.scalar_one_or_none.return_value = None
         mock_db.return_value.__enter__.return_value = mock_sess
 
-        res = await orchestrator.run_once()
+        # Pass a known trading weekday (Friday Nov 20 2026) to bypass weekend skip
+        from datetime import date as _date
+        res = await orchestrator.run_once(trade_date=_date(2026, 11, 20))
         assert res["status"] == "SKIPPED"
 
 
@@ -44,7 +46,9 @@ async def test_orchestrator_normal_cycle_unchanged():
         mock_sess.execute.return_value.scalar_one_or_none.return_value = None
         mock_db.return_value.__enter__.return_value = mock_sess
 
-        res = await orchestrator.run_once()
+        # Pass a known trading weekday (Friday Nov 20 2026) to bypass weekend skip
+        from datetime import date as _date
+        res = await orchestrator.run_once(trade_date=_date(2026, 11, 20))
         assert res["status"] in ("UNCHANGED", "APPLIED")
         assert res["rollback_triggered"] is False
 

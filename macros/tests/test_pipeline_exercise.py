@@ -207,6 +207,7 @@ def test_pipeline_exercise_complete_flow():
     mock_pos.margin_used = 0.0
     mock_pos.is_open = True
     mock_pos.updated_at = datetime.datetime(2026, 11, 20, 14, 30, 0, tzinfo=IST)
+    mock_pos.opened_at = datetime.datetime(2026, 11, 20, 14, 30, 0, tzinfo=IST)
 
     # At 14:30 IST -> Monitored, within bounds, no exit triggered
     now_1430 = datetime.datetime(2026, 11, 20, 14, 30, 0, tzinfo=IST)
@@ -374,6 +375,7 @@ def test_pipeline_exercise_with_real_stored_candles_and_sl_monitor_disabled():
     mock_pos.margin_used = 0.0
     mock_pos.is_open = True
     mock_pos.updated_at = now_1100
+    mock_pos.opened_at = now_1100
 
     # Breach SL: price drops below Stop Loss
     breach_price = signed_order["sl"] - 2.0

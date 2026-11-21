@@ -264,17 +264,32 @@ class PositionManager:
                     or "timeout" in msg.lower()
                     or "locked" in msg.lower()
                     or "deadlock" in msg.lower()
+                    or "429" in msg
+                    or "rate limit" in msg.lower()
+                    or "500" in msg
+                    or "502" in msg
+                    or "503" in msg
+                    or "504" in msg
+                    or "server error" in msg.lower()
                 )
                 if is_retriable and attempt < max_retries - 1:
                     wait_time = (attempt + 1) * 2
                     log.warning(
-                        "⚠️ Network/DB contention for %s (%s). Retrying in %ds (Attempt %d/%d)...",
+                        "⚠️ Transient broker/DB error for %s (%s). Retrying in %ds (Attempt %d/%d)...",
                         symbol,
                         msg,
                         wait_time,
                         attempt + 1,
                         max_retries,
                     )
+                    try:
+                        self.alerter.send_alert(
+                            title=f"⚠️ Exit Order Retry: {symbol}",
+                            description=f"Attempt {attempt + 1}/{max_retries} encountered transient error ({msg}). Retrying in {wait_time}s.",
+                            color=COLOR_AMBER,
+                        )
+                    except Exception:
+                        pass
                     time.sleep(wait_time)
                     continue
                 break
@@ -379,7 +394,7 @@ class PositionManager:
                         "tp_price": float(p.tp_price) if p.tp_price is not None else None,
                         "liquidation_price": float(p.liquidation_price) if p.liquidation_price is not None else None,
                         "margin_used": float(p.margin_used or 0.0),
-                        "opened_at_ist": p.updated_at.astimezone(IST).strftime("%d/%m/%Y %H:%M:%S"),
+                        "opened_at_ist": (p.opened_at if hasattr(p, "opened_at") and p.opened_at else p.updated_at).astimezone(IST).strftime("%d/%m/%Y %H:%M:%S"),
                     }
                     for p in positions_db
                 ]

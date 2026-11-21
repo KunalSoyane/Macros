@@ -204,6 +204,7 @@ class Position(Base):
     margin_used: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     funding_fees: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 

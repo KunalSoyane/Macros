@@ -7,14 +7,24 @@ import os
 # Set safe test defaults before settings singleton is imported during test collection
 os.environ["LIVE_TRADING_ARMED"] = "true"
 os.environ["MACROS_ENV"] = "paper"
+os.environ["COINDCX_SLIPPAGE_PCT"] = "0.0"
+os.environ["ACTIVE_QUOTE_MAX_AGE_SEC"] = "60"
+os.environ["SANITY_MAX_DEVIATION_PCT"] = "3.0"
+os.environ["ENTRY_CUTOFF_IST"] = "15:00"
+os.environ["INTRADAY_SQUAREOFF_IST"] = "15:20"
 
 import pytest
 
 
 @pytest.fixture(autouse=True)
 def set_paper_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure tests always run against paper env, never live."""
+    """Ensure tests always run against paper env, never live, isolated from host .env."""
     monkeypatch.setenv("MACROS_ENV", "paper")
+    monkeypatch.setenv("COINDCX_SLIPPAGE_PCT", "0.0")
+    monkeypatch.setenv("ACTIVE_QUOTE_MAX_AGE_SEC", "60")
+    monkeypatch.setenv("SANITY_MAX_DEVIATION_PCT", "3.0")
+    monkeypatch.setenv("ENTRY_CUTOFF_IST", "15:00")
+    monkeypatch.setenv("INTRADAY_SQUAREOFF_IST", "15:20")
     from config import settings
     if not settings.RISK_SIGNING_KEY.get_secret_value():
         monkeypatch.setattr(settings.RISK_SIGNING_KEY, "get_secret_value", lambda: "a" * 64)

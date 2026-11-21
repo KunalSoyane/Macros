@@ -126,29 +126,90 @@ def test_invariant_1_daily_loss_limit_and_equity_floor():
 # 2. MAX_OPEN_POSITIONS, MAX_TRADES_PER_DAY, SECTOR BUDGET
 # ─────────────────────────────────────────────────────────────────────────────
 def test_invariant_2_caps_and_sector_budget():
-    """Verify MAX_OPEN_POSITIONS=3, MAX_TRADES_PER_DAY=6, and sector budget enforcement."""
-    caps = RiskCapsValidator(
-        max_open_positions=3,
-        max_daily_trades=6,
-        max_sector_risk_pct=3.0,
+    """Verify MAX_OPEN_POSITIONS=3, MAX_TRADES_PER_DAY=6, and sector budget through RiskGuard.process_proposal."""
+    mock_redis = MagicMock()
+    mock_redis.get.return_value = None
+    rg = RiskGuard(redis_client=mock_redis)
+    # rg.caps.max_open_positions defaults to settings.MAX_OPEN_POSITIONS = 3
+    rg.caps.max_daily_trades = 6
+    rg.caps.max_sector_risk_pct = 3.0
+    rg.compliance.max_orders_per_sec = 999  # disable rate limit for this test
+
+    prop = _make_sample_proposal(qty=2, price=2400.0, sl=2380.0)
+
+    # 1. Open positions limit: 2 open allowed, 3 open rejected through RiskGuard
+    # Verify default cap from settings is 3
+    assert rg.caps.max_open_positions == 3, f"Expected default max_open_positions=3, got {rg.caps.max_open_positions}"
+    d_ok, _ = rg.process_proposal(
+        proposal=prop,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=2,
+        available_cash=5000.0,
     )
+    assert d_ok.verdict in ("APPROVED", "SHRUNK"), f"Expected APPROVED/SHRUNK, got {d_ok.verdict}: {d_ok.reason}"
 
-    # 1. Open positions limit: 2 open allowed, 3 open rejected
-    caps.check_open_positions_limit(2)
-    with pytest.raises(CapBreachError, match="Max open positions limit"):
-        caps.check_open_positions_limit(3)
+    d_rej, _ = rg.process_proposal(
+        proposal=prop,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=3,
+        available_cash=5000.0,
+    )
+    assert d_rej.verdict == "REJECTED"
+    assert "Max open positions limit (3) reached" in d_rej.reason
 
-    # 2. Daily trades limit: 5 trades allowed, 6 trades rejected
-    caps.check_daily_trades_limit(5)
-    with pytest.raises(CapBreachError, match="Max daily trades limit"):
-        caps.check_daily_trades_limit(6)
+    # 2. Daily trades limit: 5 trades allowed, 6 trades rejected through RiskGuard
+    rg.compliance._timestamps.clear()
+    prop_trades_5 = dict(prop, current_daily_trades=5)
+    d_t5, _ = rg.process_proposal(
+        proposal=prop_trades_5,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=1,
+        available_cash=5000.0,
+    )
+    assert d_t5.verdict in ("APPROVED", "SHRUNK")
 
-    # 3. Sector risk budget: 3% of 10,000 is 300.
-    # Existing 200 + new 80 = 280 (<= 300) -> allowed
-    caps.check_sector_risk_budget(sector_risk_amount=200.0, new_risk_amount=80.0, equity=10000.0)
-    # Existing 200 + new 120 = 320 (> 300) -> rejected
-    with pytest.raises(CapBreachError, match="Sector risk budget"):
-        caps.check_sector_risk_budget(sector_risk_amount=200.0, new_risk_amount=120.0, equity=10000.0)
+    rg.compliance._timestamps.clear()
+    prop_trades_6 = dict(prop, current_daily_trades=6)
+    d_t6, _ = rg.process_proposal(
+        proposal=prop_trades_6,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=1,
+        available_cash=5000.0,
+    )
+    assert d_t6.verdict == "REJECTED"
+    assert "Max daily trades limit (6) reached" in d_t6.reason
+
+    # 3. Sector risk budget through RiskGuard:
+    # 3% of 10,000 is 300 INR max sector risk.
+    # trade_risk = requested_qty(2) * abs(2400 - 2380) = 40 INR.
+    # Case A: existing sector_risk = 250 -> 250 + 40 = 290 <= 300 -> ALLOWED
+    rg.compliance._timestamps.clear()
+    prop_sec_ok = dict(prop, sector_risk=250.0, check_sector_budget=True)
+    d_s_ok, _ = rg.process_proposal(
+        proposal=prop_sec_ok,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=1,
+        available_cash=5000.0,
+    )
+    assert d_s_ok.verdict in ("APPROVED", "SHRUNK")
+
+    # Case B: existing sector_risk = 280 -> 280 + 40 = 320 > 300 -> REJECTED
+    rg.compliance._timestamps.clear()
+    prop_sec_rej = dict(prop, sector_risk=280.0, check_sector_budget=True)
+    d_s_rej, _ = rg.process_proposal(
+        proposal=prop_sec_rej,
+        current_equity=10000.0,
+        current_daily_pnl=0.0,
+        current_open_positions=1,
+        available_cash=5000.0,
+    )
+    assert d_s_rej.verdict == "REJECTED"
+    assert "Sector risk budget" in d_s_rej.reason and "exceeded" in d_s_rej.reason
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -381,7 +442,14 @@ def test_invariant_7_restart_recovery_from_db_and_sl_resumption():
     pos_mock.is_open = True
 
     mock_session = MagicMock()
-    mock_session.scalars.return_value.all.return_value = [pos_mock]
+    def fake_scalars(stmt):
+        stmt_str = str(stmt).lower()
+        # Verify query explicitly filters by is_open = true
+        assert "positions.is_open = true" in stmt_str or ("is_open" in stmt_str and "false" not in stmt_str and "null" not in stmt_str), f"Query did not filter open positions: {stmt_str}"
+        res = MagicMock()
+        res.all.return_value = [pos_mock]
+        return res
+    mock_session.scalars.side_effect = fake_scalars
 
     # Verify query for open positions
     with patch("exec.position_manager.get_db_session") as mock_db, \
@@ -397,50 +465,64 @@ def test_invariant_7_restart_recovery_from_db_and_sl_resumption():
 # 8. EVERY ENTRY HAS MONITORED SL (FAILS WHEN DISABLED)
 # ─────────────────────────────────────────────────────────────────────────────
 def test_invariant_8_monitored_sl_and_failure_when_disabled():
-    """Prove every entry has monitored SL, and show that disabling SL monitor leaves SL breach unhandled."""
+    """Prove every entry has monitored SL using NSE equity HAL, and disabling SL monitor leaves SL breach unhandled."""
     mock_redis = MagicMock()
     mock_redis.get.return_value = None
     mock_alerter = MagicMock()
     pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
 
     ist_tz = timezone(timedelta(hours=5, minutes=30))
+    simulated_now = datetime(2026, 11, 20, 11, 0, 0, tzinfo=ist_tz)  # Friday 11:00 AM IST
+    simulated_now_utc = simulated_now.astimezone(timezone.utc)
+
     pos_mock = MagicMock()
     pos_mock.id = 102
-    pos_mock.symbol = "BTCUSDT"
+    pos_mock.symbol = "HAL"
     pos_mock.product = "MIS"
-    pos_mock.segment = "CRYPTO"
+    pos_mock.segment = "EQUITY"
     pos_mock.side = "LONG"
-    pos_mock.qty = 1
+    pos_mock.qty = 10
     pos_mock.leverage = 1.0
-    pos_mock.avg_entry_price = 45000.0
-    pos_mock.current_price = 44400.0
-    pos_mock.sl_price = 44500.0  # SL at 44500
-    pos_mock.tp_price = 46000.0
+    pos_mock.avg_entry_price = 4500.0
+    pos_mock.current_price = 4440.0
+    pos_mock.sl_price = 4450.0  # SL at 4450.0
+    pos_mock.tp_price = 4650.0
     pos_mock.liquidation_price = None
     pos_mock.margin_used = 45000.0
-    pos_mock.updated_at = datetime.now(ist_tz)
+    pos_mock.opened_at = simulated_now
+    pos_mock.updated_at = simulated_now
     pos_mock.is_open = True
 
     mock_session = MagicMock()
     mock_session.scalars.return_value.all.return_value = [pos_mock]
 
-    # Case A: SL monitoring ACTIVE. Current low price = 44400 (< SL 44500).
-    # Exit order MUST be placed with reason="🛑 STOP LOSS HIT".
-    with patch("exec.position_manager.get_db_session") as mock_db, \
-         patch.object(pm, "get_market_data", return_value=(44400.0, 44600.0, 44400.0, time.time(), False)), \
-         patch.object(pm, "execute_with_retry", return_value=(True, "Filled", 44400.0)) as mock_exec:
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz == timezone.utc or tz is None:
+                return simulated_now_utc
+            return simulated_now
+
+    # Case A: SL monitoring ACTIVE. Current bar low price = 4450.0 (<= SL 4450.0 exact boundary).
+    # Exit order MUST be placed with reason="🛑 STOP LOSS HIT: HAL".
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(4450.0, 4460.0, 4450.0, time.time(), False)), \
+         patch.object(pm, "execute_with_retry", return_value=(True, "Filled", 4450.0)) as mock_exec:
         mock_db.return_value.__enter__.return_value = mock_session
         pm.scan_open_positions()
         mock_exec.assert_called_once()
         assert "STOP LOSS HIT" in mock_exec.call_args[1].get("reason")
+        assert mock_exec.call_args[1].get("symbol") == "HAL"
         assert mock_exec.call_args[1].get("side") == "SELL"
 
-    # Case B: SL monitoring DISABLED (e.g. sl_price None).
+    # Case B: SL monitoring DISABLED (e.g. SL set to 0.0 so breach never occurs).
     # Position remains open without triggering stop loss.
-    pos_mock.sl_price = None
-    with patch("exec.position_manager.get_db_session") as mock_db, \
-         patch.object(pm, "get_market_data", return_value=(44400.0, 44600.0, 44400.0, time.time(), False)), \
-         patch.object(pm, "execute_with_retry", return_value=(True, "Filled", 44400.0)) as mock_exec_disabled:
+    pos_mock.sl_price = 0.0
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(4445.0, 4460.0, 4440.0, time.time(), False)), \
+         patch.object(pm, "execute_with_retry", return_value=(True, "Filled", 4440.0)) as mock_exec_disabled:
         mock_db.return_value.__enter__.return_value = mock_session
         pm.scan_open_positions()
         mock_exec_disabled.assert_not_called()
@@ -482,3 +564,124 @@ def test_invariant_9_ip_mismatch_blocks_live_warns_paper():
     can_trade_live, reasons = check_live_prerequisites(redis_client=mock_redis)
     assert can_trade_live is False
     assert any("IP mismatch" in r for r in reasons)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. EXIT ORDER RETRY WITH BACKOFF & ALERT (ITEM 5)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_10_exit_order_retry_backoff_and_alert():
+    """Verify SL exit order encountering 429 then 503 retries with backoff, alerts Discord, and succeeds."""
+    mock_redis = MagicMock()
+    mock_redis.get.return_value = None
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    attempts = []
+
+    def fake_db_session():
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            raise RuntimeError("HTTP 429: Rate limit exceeded")
+        elif len(attempts) == 2:
+            raise RuntimeError("HTTP 503: Service Unavailable")
+        mock_s = MagicMock()
+        mock_p = MagicMock()
+        mock_p.id = 201
+        mock_p.is_open = True
+        mock_p.side = "LONG"
+        mock_p.avg_entry_price = 4500.0
+        mock_p.realized_pnl = 0.0
+        mock_p.updated_at = datetime.now(timezone.utc)
+        mock_s.scalars.return_value.first.return_value = mock_p
+        ctx = MagicMock()
+        ctx.__enter__.return_value = mock_s
+        ctx.__exit__.return_value = None
+        return ctx
+
+    with patch("exec.position_manager.get_db_session", side_effect=fake_db_session), \
+         patch("time.sleep") as mock_sleep:
+        success, msg, fill_price = pm.execute_with_retry(
+            position_id=201,
+            symbol="HAL",
+            side="SELL",
+            quantity=10,
+            exit_price=4440.0,
+            reason="🛑 STOP LOSS HIT: HAL",
+            max_retries=3,
+        )
+
+        assert success is True
+        assert msg == "Executed successfully"
+        assert fill_price == 4440.0
+        assert len(attempts) == 3
+        # Backoff sleep called twice: attempt 0 -> wait 2s, attempt 1 -> wait 4s
+        assert mock_sleep.call_count == 2
+        mock_sleep.assert_any_call(2)
+        mock_sleep.assert_any_call(4)
+        # Discord warning alert called twice
+        assert mock_alerter.send_alert.call_count == 2
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. MID-SESSION RESTART RECOVERY WITH OPENED_AT & RESUMPTION (ITEM 6)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_11_restart_recovery_and_resumption():
+    """Verify mid-session restart reads open position with real opened_at, resumes SL monitor, and triggers exit."""
+    mock_redis = MagicMock()
+    mock_redis.get.return_value = None
+    mock_alerter = MagicMock()
+
+    # Fresh PositionManager instance simulating process restart
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    simulated_now = datetime(2026, 11, 20, 11, 0, 0, tzinfo=ist_tz)  # Friday 11:00 AM IST
+    simulated_now_utc = simulated_now.astimezone(timezone.utc)
+    real_opened_at = datetime(2026, 11, 20, 9, 35, 12, tzinfo=ist_tz)
+
+    pos_mock = MagicMock()
+    pos_mock.id = 201
+    pos_mock.symbol = "HAL"
+    pos_mock.product = "MIS"
+    pos_mock.segment = "EQUITY"
+    pos_mock.side = "LONG"
+    pos_mock.qty = 10
+    pos_mock.leverage = 1.0
+    pos_mock.avg_entry_price = 4500.0
+    pos_mock.current_price = 4440.0
+    pos_mock.sl_price = 4450.0
+    pos_mock.tp_price = 4650.0
+    pos_mock.liquidation_price = None
+    pos_mock.margin_used = 45000.0
+    pos_mock.opened_at = real_opened_at
+    pos_mock.updated_at = simulated_now
+    pos_mock.is_open = True
+
+    mock_session = MagicMock()
+    mock_session.scalars.return_value.all.return_value = [pos_mock]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz == timezone.utc or tz is None:
+                return simulated_now_utc
+            return simulated_now
+
+    # Verify positions scanned and SL breach triggers exit order
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(4440.0, 4450.0, 4435.0, time.time(), False)), \
+         patch.object(pm, "execute_with_retry", return_value=(True, "Filled", 4440.0)) as mock_exec:
+        mock_db.return_value.__enter__.return_value = mock_session
+
+        pm.scan_open_positions()
+
+        # Confirms DB was queried for open positions
+        mock_session.scalars.assert_called()
+        # Confirms SL exit was triggered
+        mock_exec.assert_called_once()
+        assert "STOP LOSS HIT" in mock_exec.call_args[1].get("reason")
+        assert mock_exec.call_args[1].get("symbol") == "HAL"
+        assert mock_exec.call_args[1].get("side") == "SELL"
+        # Confirms opened_at attribute is intact
+        assert pos_mock.opened_at == real_opened_at

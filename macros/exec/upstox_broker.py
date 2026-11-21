@@ -273,6 +273,7 @@ class UpstoxLiveBroker:
                     pos.avg_entry_price = fill_price
                     pos.current_price = fill_price
                     pos.is_open = True
+                    pos.opened_at = now
                     pos.product = product_code
                     pos.segment = segment
                     pos.leverage = leverage
@@ -291,6 +292,7 @@ class UpstoxLiveBroker:
                     pos.avg_entry_price = fill_price
                     pos.current_price = fill_price
                     pos.is_open = True
+                    pos.opened_at = now
                     pos.product = product_code
                     pos.segment = segment
                     pos.leverage = leverage

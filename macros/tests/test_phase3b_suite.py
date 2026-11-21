@@ -131,6 +131,7 @@ def test_position_opened_at_1430_monitored_and_squared_off_at_1520():
     mock_pos.margin_used = 0.0
     mock_pos.is_open = True
     mock_pos.updated_at = datetime.datetime(2026, 11, 18, 14, 30, 0, tzinfo=IST)
+    mock_pos.opened_at = datetime.datetime(2026, 11, 18, 14, 30, 0, tzinfo=IST)
 
     # Case 1: At 14:30 IST -> monitored, SL/TP not hit, execute_with_retry is NOT called
     now_1430 = datetime.datetime(2026, 11, 18, 14, 30, 0, tzinfo=IST)
