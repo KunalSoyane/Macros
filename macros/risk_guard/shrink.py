@@ -82,3 +82,7 @@ def shrink_proposal_size(
         )
 
     return "APPROVED", requested_qty, None
+
+
+# Backward compatibility alias
+shrink_position_size = shrink_proposal_size

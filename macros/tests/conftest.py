@@ -7,7 +7,8 @@ import os
 # Set safe test defaults before settings singleton is imported during test collection
 os.environ["LIVE_TRADING_ARMED"] = "true"
 os.environ["MACROS_ENV"] = "paper"
-os.environ["COINDCX_SLIPPAGE_PCT"] = "0.0"
+# Production uses 0.05% slippage as configured in .env (COINDCX_SLIPPAGE_PCT=0.05 fallback in shrink.py)
+os.environ["COINDCX_SLIPPAGE_PCT"] = "0.05"
 os.environ["ACTIVE_QUOTE_MAX_AGE_SEC"] = "60"
 os.environ["SANITY_MAX_DEVIATION_PCT"] = "3.0"
 os.environ["ENTRY_CUTOFF_IST"] = "15:00"
@@ -18,9 +19,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def set_paper_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure tests always run against paper env, never live, isolated from host .env."""
+    """Ensure tests always run against paper env, matching production settings."""
     monkeypatch.setenv("MACROS_ENV", "paper")
-    monkeypatch.setenv("COINDCX_SLIPPAGE_PCT", "0.0")
+    monkeypatch.setenv("COINDCX_SLIPPAGE_PCT", "0.05")
     monkeypatch.setenv("ACTIVE_QUOTE_MAX_AGE_SEC", "60")
     monkeypatch.setenv("SANITY_MAX_DEVIATION_PCT", "3.0")
     monkeypatch.setenv("ENTRY_CUTOFF_IST", "15:00")
@@ -125,4 +126,3 @@ def client_authenticated():
     token = create_session_token("owner")
     client.cookies.set(SESSION_COOKIE_NAME, token)
     return client
-

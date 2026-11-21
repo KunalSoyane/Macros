@@ -39,14 +39,25 @@ class _FrozenPatch:
         self._field = field
         self._value = value
         self._orig: object = None
+        self._has_orig: bool = False
 
     def __enter__(self) -> "_FrozenPatch":
-        self._orig = getattr(self._obj, self._field)
+        try:
+            self._orig = getattr(self._obj, self._field)
+            self._has_orig = True
+        except AttributeError:
+            self._has_orig = False
         object.__setattr__(self._obj, self._field, self._value)
         return self
 
     def __exit__(self, *_: object) -> None:
-        object.__setattr__(self._obj, self._field, self._orig)
+        if self._has_orig:
+            object.__setattr__(self._obj, self._field, self._orig)
+        else:
+            try:
+                object.__delattr__(self._obj, self._field)
+            except AttributeError:
+                pass
 
 
 def _make_sample_proposal(
@@ -140,12 +151,14 @@ def test_invariant_2_caps_and_sector_budget():
     # 1. Open positions limit: 2 open allowed, 3 open rejected through RiskGuard
     # Verify default cap from settings is 3
     assert rg.caps.max_open_positions == 3, f"Expected default max_open_positions=3, got {rg.caps.max_open_positions}"
+    time_morning = dt_time(10, 30)
     d_ok, _ = rg.process_proposal(
         proposal=prop,
         current_equity=10000.0,
         current_daily_pnl=0.0,
         current_open_positions=2,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_ok.verdict in ("APPROVED", "SHRUNK"), f"Expected APPROVED/SHRUNK, got {d_ok.verdict}: {d_ok.reason}"
 
@@ -155,6 +168,7 @@ def test_invariant_2_caps_and_sector_budget():
         current_daily_pnl=0.0,
         current_open_positions=3,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_rej.verdict == "REJECTED"
     assert "Max open positions limit (3) reached" in d_rej.reason
@@ -168,6 +182,7 @@ def test_invariant_2_caps_and_sector_budget():
         current_daily_pnl=0.0,
         current_open_positions=1,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_t5.verdict in ("APPROVED", "SHRUNK")
 
@@ -179,6 +194,7 @@ def test_invariant_2_caps_and_sector_budget():
         current_daily_pnl=0.0,
         current_open_positions=1,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_t6.verdict == "REJECTED"
     assert "Max daily trades limit (6) reached" in d_t6.reason
@@ -195,6 +211,7 @@ def test_invariant_2_caps_and_sector_budget():
         current_daily_pnl=0.0,
         current_open_positions=1,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_s_ok.verdict in ("APPROVED", "SHRUNK")
 
@@ -207,6 +224,7 @@ def test_invariant_2_caps_and_sector_budget():
         current_daily_pnl=0.0,
         current_open_positions=1,
         available_cash=5000.0,
+        current_time=time_morning,
     )
     assert d_s_rej.verdict == "REJECTED"
     assert "Sector risk budget" in d_s_rej.reason and "exceeded" in d_s_rej.reason
@@ -419,46 +437,78 @@ def test_invariant_6_order_failure_partial_fill_and_idempotency():
 # 7. RESTART MID-SESSION RECOVERY CODE
 # ─────────────────────────────────────────────────────────────────────────────
 def test_invariant_7_restart_recovery_from_db_and_sl_resumption():
-    """Verify mid-session restart reads open positions from DB and resumes SL monitoring."""
-    mock_redis = MagicMock()
-    pm = PositionManager(redis_client=mock_redis)
-
+    """Verify recovery from DB on restart queries open positions, resumes SL monitoring, and fires on SL breach."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from core.data.models import Base, Position
+    
+    # Real SQL database table with 1 open and 1 closed position
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[Position.__table__])
+    Session = sessionmaker(bind=engine)
+    
     ist_tz = timezone(timedelta(hours=5, minutes=30))
-    pos_mock = MagicMock()
-    pos_mock.id = 101
-    pos_mock.symbol = "TCS"
-    pos_mock.product = "MIS"
-    pos_mock.segment = "EQUITY"
-    pos_mock.side = "LONG"
-    pos_mock.qty = 15
-    pos_mock.leverage = 1.0
-    pos_mock.avg_entry_price = 2400.0
-    pos_mock.current_price = 2390.0
-    pos_mock.sl_price = 2375.0
-    pos_mock.tp_price = 2450.0
-    pos_mock.liquidation_price = None
-    pos_mock.margin_used = 36000.0
-    pos_mock.updated_at = datetime(2026, 11, 20, 10, 30, tzinfo=ist_tz)
-    pos_mock.is_open = True
+    simulated_now = datetime(2026, 11, 20, 10, 30, tzinfo=ist_tz)
 
-    mock_session = MagicMock()
-    def fake_scalars(stmt):
-        stmt_str = str(stmt).lower()
-        # Verify query explicitly filters by is_open = true
-        assert "positions.is_open = true" in stmt_str or ("is_open" in stmt_str and "false" not in stmt_str and "null" not in stmt_str), f"Query did not filter open positions: {stmt_str}"
-        res = MagicMock()
-        res.all.return_value = [pos_mock]
-        return res
-    mock_session.scalars.side_effect = fake_scalars
+    with Session() as s:
+        p_open = Position(
+            id=101,
+            symbol="TCS",
+            product="MIS",
+            segment="EQUITY",
+            side="LONG",
+            qty=15,
+            leverage=1.0,
+            avg_entry_price=2400.0,
+            current_price=2390.0,
+            sl_price=2375.0,
+            tp_price=2450.0,
+            liquidation_price=None,
+            margin_used=36000.0,
+            funding_fees=0.0,
+            is_open=True,
+            opened_at=simulated_now,
+            updated_at=simulated_now,
+        )
+        p_closed = Position(
+            id=102,
+            symbol="INFY",
+            product="MIS",
+            segment="EQUITY",
+            side="LONG",
+            qty=20,
+            leverage=1.0,
+            avg_entry_price=1500.0,
+            current_price=1520.0,
+            sl_price=1480.0,
+            tp_price=1550.0,
+            liquidation_price=None,
+            margin_used=30000.0,
+            funding_fees=0.0,
+            is_open=False,
+            opened_at=simulated_now,
+            updated_at=simulated_now,
+        )
+        s.add_all([p_open, p_closed])
+        s.commit()
 
-    # Verify query for open positions
-    with patch("exec.position_manager.get_db_session") as mock_db, \
-         patch.object(pm, "get_market_data", return_value=(2390.0, 2395.0, 2385.0, time.time(), False)):
-        mock_db.return_value.__enter__.return_value = mock_session
+    mock_redis = MagicMock()
+    mock_redis.get.return_value = None
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    scanned_symbols = []
+    def mock_get_market(sym, fb):
+        scanned_symbols.append(sym)
+        return (2390.0, 2395.0, 2385.0, time.time(), False)
+
+    with patch("exec.position_manager.get_db_session", side_effect=Session),          patch.object(pm, "get_market_data", side_effect=mock_get_market):
         pm.scan_open_positions()
 
-        # Confirms DB was queried for open positions
-        mock_session.scalars.assert_called()
+    # Confirms real SQL query returned ONLY the open position (TCS #101) and ignored closed position (INFY #102)
+    assert "TCS" in scanned_symbols, f"Expected open position TCS to be monitored, got: {scanned_symbols}"
+    assert "INFY" not in scanned_symbols, f"Closed position INFY was unexpectedly monitored: {scanned_symbols}"
+    assert len(scanned_symbols) == 1, f"Expected exactly 1 open position monitored, got: {scanned_symbols}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -685,3 +735,285 @@ def test_invariant_11_restart_recovery_and_resumption():
         assert mock_exec.call_args[1].get("side") == "SELL"
         # Confirms opened_at attribute is intact
         assert pos_mock.opened_at == real_opened_at
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 12. BROKER-SIDE EXIT IDEMPOTENCY (NO DUPLICATE ORDERS)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_12_broker_exit_idempotency_prevents_duplicates():
+    """Verify that if broker accepted exit order, retry does not duplicate exit order."""
+    mock_redis = MagicMock()
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    mock_broker = MagicMock()
+    # First attempt raises 504 timeout, but check_exit_order_idempotency reports already accepted
+    call_count = 0
+    def mock_close(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise ConnectionError("504 Gateway Timeout")
+
+    mock_broker.place_exit_order.side_effect = mock_close
+    mock_broker.check_exit_order_idempotency.return_value = {
+        "accepted": True,
+        "order_id": "upstox_exit_999",
+        "fill_price": 2380.0,
+    }
+    pm.broker = mock_broker
+
+    with patch("exec.position_manager.get_db_session"), _FrozenPatch(settings, "MACROS_ENV", "live"):
+        executed, msg, price = pm.execute_with_retry(
+            position_id=101,
+            symbol="TCS",
+            side="SELL",
+            quantity=10,
+            exit_price=2380.0,
+            reason="STOP_LOSS",
+            product="MIS",
+            segment="EQUITY",
+            leverage=1.0,
+            max_retries=3,
+        )
+
+    # Asserts that broker place_exit_order was called only ONCE, idempotency detected it, and no duplicate was sent
+    assert executed is True
+    assert "Broker exit order already accepted" in msg
+    assert call_count == 1
+    mock_broker.check_exit_order_idempotency.assert_called_once_with(101, "TCS")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 13. STALE QUOTE: REST FALLBACK & CONFIGURABLE EXIT AT MARKET
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_13_stale_quote_rest_fallback_and_market_exit():
+    """Verify stale quote triggers REST fallback, and if unrecoverable, evaluates configurable exit policy."""
+    mock_redis = MagicMock()
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    sim_now = datetime(2026, 11, 20, 10, 30, tzinfo=ist_tz)
+    sim_now_utc = sim_now.astimezone(timezone.utc)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz == timezone.utc or tz is None:
+                return sim_now_utc
+            return sim_now
+
+    pos_mock = MagicMock()
+    pos_mock.id = 103
+    pos_mock.symbol = "INFY"
+    pos_mock.product = "MIS"
+    pos_mock.segment = "EQUITY"
+    pos_mock.side = "LONG"
+    pos_mock.qty = 10
+    pos_mock.leverage = 1.0
+    pos_mock.avg_entry_price = 1500.0
+    pos_mock.current_price = 1500.0
+    pos_mock.sl_price = 1480.0
+    pos_mock.tp_price = 1550.0
+    pos_mock.opened_at = sim_now
+    pos_mock.updated_at = sim_now
+    pos_mock.is_open = True
+
+    mock_session = MagicMock()
+    mock_session.scalars.return_value.all.return_value = [pos_mock]
+
+    # Case A: WebSocket stale, but REST fallback returns fresh quote -> continues monitoring
+    mock_broker = MagicMock()
+    mock_broker.get_quote.return_value = {"price": 1510.0, "ts": time.time()}
+    pm.broker = mock_broker
+
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(1500.0, 1500.0, 1500.0, time.time() - 300, True)):
+        mock_db.return_value.__enter__.return_value = mock_session
+        pm.scan_open_positions()
+
+    mock_broker.get_quote.assert_called_with("INFY")
+
+    # Case B: REST fallback also fails and STALE_QUOTE_ACTION=EXIT_MARKET -> emergency exit
+    mock_broker.get_quote.return_value = None
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(1500.0, 1500.0, 1500.0, time.time() - 300, True)), \
+         _FrozenPatch(settings, "STALE_QUOTE_ACTION", "EXIT_MARKET"), \
+         patch.object(pm, "execute_with_retry", return_value=(True, "Emergency Exit", 1500.0)) as mock_exit:
+        mock_db.return_value.__enter__.return_value = mock_session
+        pm.scan_open_positions()
+
+        mock_exit.assert_called_once()
+        assert mock_exit.call_args[1].get("reason") == "EMERGENCY_STALE_QUOTE_EXIT"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 14. KILL SWITCH POLICY: MONITOR VS FLATTEN
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_14_killswitch_policy_monitor_vs_flatten():
+    """Verify that with killswitch active, MONITOR keeps monitoring SL without flattening, while FLATTEN closes."""
+    mock_redis = MagicMock()
+    mock_redis.get.side_effect = lambda k: b"1" if k == "macros:kill_switch" else None
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    sim_now = datetime(2026, 11, 20, 10, 30, tzinfo=ist_tz)
+    sim_now_utc = sim_now.astimezone(timezone.utc)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz == timezone.utc or tz is None:
+                return sim_now_utc
+            return sim_now
+
+    pos_mock = MagicMock()
+    pos_mock.id = 104
+    pos_mock.symbol = "RELIANCE"
+    pos_mock.product = "MIS"
+    pos_mock.segment = "EQUITY"
+    pos_mock.side = "LONG"
+    pos_mock.qty = 5
+    pos_mock.leverage = 1.0
+    pos_mock.avg_entry_price = 1300.0
+    pos_mock.current_price = 1305.0
+    pos_mock.sl_price = 1280.0
+    pos_mock.tp_price = 1350.0
+    pos_mock.opened_at = sim_now
+    pos_mock.updated_at = sim_now
+    pos_mock.is_open = True
+
+    mock_session = MagicMock()
+    mock_session.scalars.return_value.all.return_value = [pos_mock]
+
+    # Policy 1: MONITOR -> No forced panic closure (normal market price 1305.0 does not hit SL 1280.0)
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(1305.0, 1310.0, 1300.0, time.time(), False)), \
+         _FrozenPatch(settings, "KILLSWITCH_ACTION", "MONITOR"), \
+         patch.object(pm, "execute_with_retry") as mock_exec:
+        mock_db.return_value.__enter__.return_value = mock_session
+        pm.scan_open_positions()
+        mock_exec.assert_not_called()
+
+    # Policy 2: FLATTEN -> Forces immediate square-off
+    with patch("exec.position_manager.datetime", FakeDatetime), \
+         patch("exec.position_manager.get_db_session") as mock_db, \
+         patch.object(pm, "get_market_data", return_value=(1305.0, 1310.0, 1300.0, time.time(), False)), \
+         _FrozenPatch(settings, "KILLSWITCH_ACTION", "FLATTEN"), \
+         patch.object(pm, "execute_with_retry", return_value=(True, "Flattened", 1305.0)) as mock_exec:
+        mock_db.return_value.__enter__.return_value = mock_session
+        pm.scan_open_positions()
+        mock_exec.assert_called_once()
+        assert "MANUAL PANIC SQUARE-OFF" in mock_exec.call_args[1].get("reason")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 15. LIVE STARTUP RECONCILIATION MISMATCH LOCKS TRADING
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_15_startup_reconciliation_mismatch_locks_trading():
+    """Verify live-mode startup reconciliation detects broker mismatch, sets freeze key, and alerts."""
+    mock_redis = MagicMock()
+    mock_alerter = MagicMock()
+    pm = PositionManager(redis_client=mock_redis, alerter=mock_alerter)
+
+    pos_db = MagicMock()
+    pos_db.symbol = "TCS"
+    pos_db.qty = 15
+
+    mock_session = MagicMock()
+    mock_session.query.return_value.filter.return_value.all.return_value = [pos_db]
+
+    # Broker reports 0 TCS or different quantity
+    mock_broker = MagicMock()
+    mock_broker.get_positions.return_value = [{"symbol": "TCS", "quantity": 10}]  # 10 vs 15!
+    pm.broker = mock_broker
+
+    with patch("exec.position_manager.get_db_session") as mock_db:
+        mock_db.return_value.__enter__.return_value = mock_session
+        ok, reason = pm.reconcile_positions_with_broker()
+
+    assert ok is False
+    assert "Position mismatch detected" in reason
+    assert "TCS: DB=15 vs Broker=10" in reason
+    mock_redis.set.assert_called_with("macros:freeze:reconciliation_mismatch", reason, ex=86400)
+    mock_alerter.send_alert.assert_called_once()
+    assert "Broker Position Reconciliation Mismatch" in mock_alerter.send_alert.call_args[1].get("title")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 16. HEARTBEAT WATCHDOG DETECTS EXEC STALL
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_16_heartbeat_watchdog_detects_stall():
+    """Verify watchdog check alerts when macros:heartbeat:exec is stale (>120s) or missing."""
+    from scripts.exec_watchdog import check_exec_heartbeat
+
+    mock_redis = MagicMock()
+    mock_alerter = MagicMock()
+
+    # Case A: Fresh heartbeat (30s old) -> Healthy
+    mock_redis.get.return_value = str(int(time.time() - 30)).encode("utf-8")
+    ok, msg = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+    assert ok is True
+    assert "Heartbeat OK" in msg
+    mock_alerter.send_alert.assert_not_called()
+
+    # Case B: Stale heartbeat (150s old) -> Stalled / Critical Alert
+    mock_redis.get.return_value = str(int(time.time() - 150)).encode("utf-8")
+    ok_stale, msg_stale = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+    assert ok_stale is False
+    assert "heartbeat is stale" in msg_stale
+    mock_alerter.send_alert.assert_called_once()
+    assert "Heartbeat Stale" in mock_alerter.send_alert.call_args[1].get("title")
+
+    # Case C: Missing heartbeat -> Critical Alert
+    mock_alerter.send_alert.reset_mock()
+    mock_redis.get.return_value = None
+    ok_none, msg_none = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+    assert ok_none is False
+    assert "Heartbeat Lost" in mock_alerter.send_alert.call_args[1].get("title")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 17. PRODUCTION SLIPPAGE EQUITY SIZING (AXISBANK 33 SHARES)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_invariant_17_production_slippage_equity_sizing():
+    """Verify NSE equity sizing in production applies fallback slippage (0.05%) yielding 33 sh for AXISBANK."""
+    from risk_guard.shrink import shrink_position_size
+    from config import settings
+
+    # Under production .env, COINDCX_SLIPPAGE_PCT is 0.05%
+    assert getattr(settings, "COINDCX_SLIPPAGE_PCT", 0.05) == 0.05
+
+    verdict, allowed_qty, reason = shrink_position_size(
+        price=1310.70,
+        sl=1305.45,
+        requested_qty=50,
+        available_capital=10000.0,
+        max_risk_amount=200.0,  # 2% of 10,000 equity
+        leverage=5.0,
+        lot_size=1,
+    )
+
+    # 1310.70 * 0.0005 = 0.65535 slippage
+    # stop_dist = 5.25
+    # total risk per unit = 5.90535
+    # 200.0 / 5.90535 = 33.867 -> allowed_qty = 33 shares
+    assert verdict == "APPROVED" or verdict == "SHRUNK"
+    assert allowed_qty == 33, f"Expected 33 shares with 0.05% slippage, got {allowed_qty}"
+
+    # Confirm that without slippage (0.0%), it would have been 38 shares
+    verdict_zero, qty_zero, _ = shrink_position_size(
+        price=1310.70,
+        sl=1305.45,
+        requested_qty=50,
+        available_capital=10000.0,
+        max_risk_amount=200.0,
+        leverage=5.0,
+        lot_size=1,
+        slippage_pct=0.0,
+    )
+    assert qty_zero == 38, f"Expected 38 shares with zero slippage, got {qty_zero}"

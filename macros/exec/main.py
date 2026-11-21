@@ -106,6 +106,13 @@ async def main() -> None:
     from exec.position_manager import PositionManager
     manager = PositionManager()
 
+    # Reconcile open positions with broker on live startup
+    if settings.MACROS_ENV == "live":
+        ok, reason = manager.reconcile_positions_with_broker()
+        if not ok:
+            logger.critical("Startup broker reconciliation failed: %s", reason)
+            sys.exit(1)
+
     monitor_interval = max(5, int(settings.MONITOR_SECONDS))
 
     while True:

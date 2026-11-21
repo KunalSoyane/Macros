@@ -290,9 +290,35 @@ class PositionManager:
                         )
                     except Exception:
                         pass
+                    # Query broker-side idempotency before retry after timeout/5xx
+                    if hasattr(self.broker, "check_exit_order_idempotency"):
+                        try:
+                            idemp_res = self.broker.check_exit_order_idempotency(position_id, symbol)
+                            if idemp_res and idemp_res.get("accepted"):
+                                log.info("Broker confirmed exit order already accepted for %s. Skipping duplicate.", symbol)
+                                with get_db_session() as session:
+                                    p = session.get(Position, position_id)
+                                    if p:
+                                        p.is_open = False
+                                        p.updated_at = datetime.now(timezone.utc)
+                                return True, "Broker exit order already accepted", float(idemp_res.get("fill_price", exit_price))
+                        except Exception as idemp_exc:
+                            log.debug("Broker idempotency check exception: %s", idemp_exc)
+
                     time.sleep(wait_time)
                     continue
                 break
+
+        # Final failure: log critical alert for next monitoring cycle retry
+        log.error("🚨 CRITICAL: Exit order for %s FAILED after %d attempts! Error: %s. Will retry on next scan loop.", symbol, max_retries, msg)
+        try:
+            self.alerter.send_alert(
+                title=f"🚨 CRITICAL: Exit Order Failed — {symbol}",
+                description=f"Exit order for position #{position_id} ({symbol}) failed after {max_retries} attempts: {msg}.\nPosition remains open and will be retried on next monitor cycle.",
+                color=0xE74C3C,
+            )
+        except Exception:
+            pass
 
         return False, msg, 0.0
 
@@ -427,9 +453,21 @@ class PositionManager:
         except Exception:
             sq_time = dt_time(15, 20)
         is_eod_panic = now_ist.time() >= sq_time
+        # Heartbeat: update timestamp in Redis on every scan
+        if self.r:
+            try:
+                self.r.set("macros:heartbeat:exec", str(int(time.time())), ex=300)
+            except Exception:
+                pass
+
         manual_panic_flag = os.path.exists(PANIC_FLAG)
         redis_killswitch_active, ks_reason = self.killswitch.is_frozen()
-        manual_panic = manual_panic_flag or redis_killswitch_active
+        ks_action = getattr(settings, "KILLSWITCH_ACTION", "FLATTEN").upper()
+        if redis_killswitch_active and ks_action == "MONITOR":
+            # Under MONITOR policy, keep monitoring SL/TP stops without forced liquidation
+            manual_panic = manual_panic_flag
+        else:
+            manual_panic = manual_panic_flag or redis_killswitch_active
         today_date = now_ist.strftime("%d/%m/%Y")
 
         valid_positions: list[dict[str, Any]] = []
@@ -519,32 +557,64 @@ class PositionManager:
                 )
 
                 if is_stale:
-                    stale_limit = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60)
-                    log.warning(
-                        "⚠️ STALE QUOTE for %s: quote age exceeds %ds (source_ts=%s). Skipping stops/TP evaluation.",
-                        symbol,
-                        stale_limit,
-                        source_ts,
-                    )
-                    # Set freeze flag in Redis to block new entries on stale symbols
-                    try:
-                        self.r.set(
-                            f"macros:freeze:stale_quote:{symbol}",
-                            f"Stale quote (age > {stale_limit}s)",
-                            ex=300,
-                        )
-                    except Exception as r_exc:
-                        log.debug("Could not set stale quote freeze in Redis: %s", r_exc)
+                    # Step 1: Attempt REST fallback quote
+                    rest_price = None
+                    if hasattr(self.broker, "get_quote"):
+                        try:
+                            rest_q = self.broker.get_quote(symbol)
+                            if rest_q and isinstance(rest_q, dict):
+                                q_ts = rest_q.get("ts", time.time())
+                                if time.time() - q_ts <= getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60):
+                                    rest_price = float(rest_q.get("price", 0.0))
+                        except Exception as r_exc:
+                            log.debug("REST quote fallback failed for %s: %s", symbol, r_exc)
 
-                    self.alerter.send_alert(
-                        title="⚠️ Stale Price Quote Detected",
-                        description=(
-                            f"**{symbol}** quote is stale (age > {stale_limit}s).\n"
-                            f"SL/TP and trailing stop checks suspended for this position until fresh ticks arrive."
-                        ),
-                        color=COLOR_AMBER,
-                    )
-                    continue
+                    if rest_price and rest_price > 0:
+                        live_price = rest_price
+                        is_stale = False
+                        log.info("✅ REST fallback quote recovered for %s: ₹%.2f", symbol, live_price)
+                    else:
+                        stale_limit = getattr(settings, "ACTIVE_QUOTE_MAX_AGE_SEC", 60)
+                        log.warning(
+                            "⚠️ STALE QUOTE for %s: quote age exceeds %ds. REST fallback failed.",
+                            symbol,
+                            stale_limit,
+                        )
+                        try:
+                            self.r.set(
+                                f"macros:freeze:stale_quote:{symbol}",
+                                f"Stale quote (age > {stale_limit}s)",
+                                ex=300,
+                            )
+                        except Exception as r_exc:
+                            log.debug("Could not set stale quote freeze in Redis: %s", r_exc)
+
+                        self.alerter.send_alert(
+                            title="⚠️ Stale Price Quote Detected",
+                            description=(
+                                f"**{symbol}** quote is stale (age > {stale_limit}s). REST fallback failed.\n"
+                                f"Checks suspended or exit-at-market policy evaluated."
+                            ),
+                            color=COLOR_AMBER,
+                        )
+
+                        # Step 2: Configurable exit-at-market policy
+                        stale_action = getattr(settings, "STALE_QUOTE_ACTION", "HOLD").upper()
+                        if stale_action in ("EXIT_MARKET", "EXIT_AT_MARKET"):
+                            log.error("🚨 STALE_QUOTE_ACTION=EXIT_MARKET triggered for %s. Executing emergency market exit.", symbol)
+                            close_side = "SELL" if is_long else "BUY"
+                            self.execute_with_retry(
+                                position_id=pos_id,
+                                symbol=symbol,
+                                side=close_side,
+                                quantity=qty,
+                                exit_price=entry_price,
+                                reason="EMERGENCY_STALE_QUOTE_EXIT",
+                                product=product,
+                                segment=segment,
+                                leverage=leverage,
+                            )
+                        continue
 
                 # Update live current price and unrealized PnL in database
                 unrealized = (live_price - entry_price) * qty if is_long else (entry_price - live_price) * qty
@@ -727,6 +797,61 @@ class PositionManager:
                 log.info("🚨 Manual panic pass complete — panic.flag cleared.")
             except Exception as exc:
                 log.warning("Could not remove panic.flag: %s", exc)
+
+    def reconcile_positions_with_broker(self) -> Tuple[bool, str | None]:
+        """
+        Startup reconciliation for live mode.
+        Queries open positions from PostgreSQL and compares against broker.get_positions().
+        If any mismatch, sets Redis freeze key and sends critical alert.
+        """
+        with get_db_session() as session:
+            db_positions = {
+                p.symbol: p.qty for p in session.query(Position).filter(Position.is_open == True).all()
+            }
+        broker_positions = {}
+        if hasattr(self.broker, "get_positions"):
+            try:
+                raw_b_pos = self.broker.get_positions()
+                for bp in raw_b_pos:
+                    sym = bp.get("symbol")
+                    qty = abs(int(bp.get("quantity", 0)))
+                    if qty > 0:
+                        broker_positions[sym] = qty
+            except Exception as exc:
+                reason = f"Failed to fetch broker positions during reconciliation: {exc}"
+                self._freeze_and_alert_reconciliation(reason)
+                return False, reason
+
+        mismatches = []
+        all_symbols = set(db_positions.keys()) | set(broker_positions.keys())
+        for sym in all_symbols:
+            db_q = db_positions.get(sym, 0)
+            br_q = broker_positions.get(sym, 0)
+            if db_q != br_q:
+                mismatches.append(f"{sym}: DB={db_q} vs Broker={br_q}")
+
+        if mismatches:
+            reason = f"Position mismatch detected: {'; '.join(mismatches)}"
+            self._freeze_and_alert_reconciliation(reason)
+            return False, reason
+
+        return True, None
+
+    def _freeze_and_alert_reconciliation(self, reason: str) -> None:
+        """Lock trading and dispatch Discord alert upon reconciliation failure."""
+        if self.r:
+            try:
+                self.r.set("macros:freeze:reconciliation_mismatch", reason, ex=86400)
+            except Exception:
+                pass
+        try:
+            self.alerter.send_alert(
+                title="🚨 CRITICAL: Broker Position Reconciliation Mismatch",
+                description=f"Startup reconciliation failed:\n{reason}\nTrading entries locked.",
+                color=0xE74C3C,
+            )
+        except Exception:
+            pass
 
 
 def run_sniper_loop() -> None:

@@ -300,6 +300,14 @@ class Settings(BaseSettings):
         default="15:00",
         description="IST time after which position manager idles when flat (replaces hardcoded 14:15).",
     )
+    STALE_QUOTE_ACTION: str = Field(
+        default="HOLD",
+        description="Action when quote is stale and REST fallback fails: 'HOLD' or 'EXIT_MARKET'.",
+    )
+    KILLSWITCH_ACTION: str = Field(
+        default="FLATTEN",
+        description="Position monitor action on kill-switch activation: 'FLATTEN' (force close) or 'MONITOR' (continue SL/TP).",
+    )
 
     # Screener & Universe
     UNIVERSE_SOURCE: str = Field(
