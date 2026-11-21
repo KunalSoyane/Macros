@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+ARG GIT_SHA=unknown
+LABEL build.git-sha=${GIT_SHA}
+
 # Selenium needs Chrome; install in login container only
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium chromium-driver \

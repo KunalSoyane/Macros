@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+ARG GIT_SHA=unknown
+LABEL build.git-sha=${GIT_SHA}
+
 # Run as non-root (uid 1000)
 RUN groupadd -r macros && useradd -r -g macros -u 1000 macros
 
