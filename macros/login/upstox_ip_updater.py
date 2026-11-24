@@ -256,8 +256,19 @@ def update_upstox_static_ips_with_driver(
 
 
 def _sync_local_ip_config(new_ip: str, redis_client: Any = None) -> None:
-    """Update settings, .env file, and clear Redis freeze flag."""
-    settings.UPSTOX_WHITELISTED_IP = new_ip
+    """Update writable Redis config, .env file, and clear Redis freeze flag."""
+    if redis_client is not None:
+        try:
+            redis_client.set("macros:config:upstox_whitelisted_ip", new_ip)
+            logger.info("Stored effective UPSTOX_WHITELISTED_IP in Redis: %s", new_ip)
+        except Exception as exc:
+            logger.warning("Failed to store effective IP in Redis: %s", exc)
+
+    # Safe in-memory update avoiding frozen Pydantic Settings error
+    try:
+        object.__setattr__(settings, "UPSTOX_WHITELISTED_IP", new_ip)
+    except Exception:
+        pass
 
     # Update .env
     try:

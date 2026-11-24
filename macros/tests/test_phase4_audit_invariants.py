@@ -954,27 +954,28 @@ def test_invariant_16_heartbeat_watchdog_detects_stall():
     mock_redis = MagicMock()
     mock_alerter = MagicMock()
 
-    # Case A: Fresh heartbeat (30s old) -> Healthy
-    mock_redis.get.return_value = str(int(time.time() - 30)).encode("utf-8")
-    ok, msg = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
-    assert ok is True
-    assert "Heartbeat OK" in msg
-    mock_alerter.send_alert.assert_not_called()
+    with patch("exec.watchdog.is_market_hours_with_grace", return_value=True):
+        # Case A: Fresh heartbeat (30s old) -> Healthy
+        mock_redis.get.return_value = str(int(time.time() - 30)).encode("utf-8")
+        ok, msg = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+        assert ok is True
+        assert "Heartbeat OK" in msg
+        mock_alerter.send_alert.assert_not_called()
 
-    # Case B: Stale heartbeat (150s old) -> Stalled / Critical Alert
-    mock_redis.get.return_value = str(int(time.time() - 150)).encode("utf-8")
-    ok_stale, msg_stale = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
-    assert ok_stale is False
-    assert "heartbeat is stale" in msg_stale
-    mock_alerter.send_alert.assert_called_once()
-    assert "Heartbeat Stale" in mock_alerter.send_alert.call_args[1].get("title")
+        # Case B: Stale heartbeat (150s old) -> Stalled / Critical Alert
+        mock_redis.get.return_value = str(int(time.time() - 150)).encode("utf-8")
+        ok_stale, msg_stale = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+        assert ok_stale is False
+        assert "heartbeat is stale" in msg_stale
+        mock_alerter.send_alert.assert_called_once()
+        assert "Heartbeat Stale" in mock_alerter.send_alert.call_args[1].get("title")
 
-    # Case C: Missing heartbeat -> Critical Alert
-    mock_alerter.send_alert.reset_mock()
-    mock_redis.get.return_value = None
-    ok_none, msg_none = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
-    assert ok_none is False
-    assert "Heartbeat Lost" in mock_alerter.send_alert.call_args[1].get("title")
+        # Case C: Missing heartbeat -> Critical Alert
+        mock_alerter.send_alert.reset_mock()
+        mock_redis.get.return_value = None
+        ok_none, msg_none = check_exec_heartbeat(redis_client=mock_redis, alerter=mock_alerter, max_age_sec=120)
+        assert ok_none is False
+        assert "Heartbeat Lost" in mock_alerter.send_alert.call_args[1].get("title")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

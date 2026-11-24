@@ -62,14 +62,15 @@ class SecretRedactionFilter(logging.Filter):
             val = getattr(settings, field_name, None)
             if isinstance(val, SecretStr):
                 secret_str = val.get_secret_value()
-                if secret_str and len(secret_str) >= 4:
+                if secret_str and len(secret_str) >= 4 and not secret_str.startswith("macros:"):
                     secrets.add(secret_str)
-            elif isinstance(val, str) and any(
-                k in field_name.upper()
-                for k in ("KEY", "SECRET", "PASSWORD", "TOKEN", "HASH")
-            ):
-                if val and len(val) >= 6:
-                    secrets.add(val)
+            elif isinstance(val, str):
+                if val.startswith("macros:"):
+                    continue
+                sensitive_terms = ("API_KEY", "SIGNING_KEY", "SECRET_KEY", "PRIVATE_KEY", "SECRET", "PASSWORD", "TOKEN", "HASH")
+                if any(k in field_name.upper() for k in sensitive_terms):
+                    if val and len(val) >= 6:
+                        secrets.add(val)
 
         # Sort secrets longest-first to prevent partial substring collisions
         return sorted(secrets, key=len, reverse=True)

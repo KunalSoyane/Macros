@@ -25,9 +25,13 @@ _default_sessionmaker: sessionmaker[Session] | None = None
 
 def get_database_url() -> str:
     """Return the primary database connection URL from settings."""
-    url = settings.DATABASE_URL.get_secret_value()
+    url = settings.DATABASE_URL.get_secret_value() if settings.DATABASE_URL else ""
     if not url:
-        return "postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros"
+        url = "postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros"
+    # When running on host outside Docker, map @postgres: to @localhost:
+    import os
+    if not os.path.exists("/.dockerenv") and "@postgres:" in url:
+        url = url.replace("@postgres:", "@localhost:")
     return url
 
 

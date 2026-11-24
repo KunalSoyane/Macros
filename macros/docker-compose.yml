@@ -430,7 +430,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-    command: ["python", "scripts/exec_watchdog.py", "--loop", "--interval", "30", "--max-age", "120"]
+    command: ["python", "-m", "exec.watchdog", "--loop", "--interval", "30", "--max-age", "120"]
 
   # ── kronos (optional ML signal) ──────────────────────────────────────────────
   kronos:

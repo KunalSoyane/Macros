@@ -192,6 +192,47 @@ class RiskGuard:
             )
             return decision, signed_order
 
+        # ── 3b. Per-Symbol Guard: No new entry if symbol has open position or pending order ──
+        open_symbols = proposal.get("open_symbols")
+        if open_symbols is not None:
+            if symbol in open_symbols:
+                decision = self._record_decision(
+                    proposal_id=proposal_id,
+                    symbol=symbol,
+                    strategy=strategy,
+                    verdict="REJECTED",
+                    requested_qty=requested_qty,
+                    approved_qty=0,
+                    reason=f"Entry rejected: Symbol {symbol} already has an active open position or pending order",
+                )
+                return decision, None
+        else:
+            try:
+                from core.data.db import get_db_session
+                from core.data.models import Order, Position
+                with get_db_session() as session:
+                    has_open = session.query(Position).filter(
+                        Position.symbol == symbol,
+                        Position.is_open == True  # noqa: E712
+                    ).first() is not None
+                    has_pending = session.query(Order).filter(
+                        Order.symbol == symbol,
+                        Order.status.in_(["PENDING", "SUBMITTED", "TRIGGER_PENDING"])
+                    ).first() is not None
+                    if has_open or has_pending:
+                        decision = self._record_decision(
+                            proposal_id=proposal_id,
+                            symbol=symbol,
+                            strategy=strategy,
+                            verdict="REJECTED",
+                            requested_qty=requested_qty,
+                            approved_qty=0,
+                            reason=f"Entry rejected: Symbol {symbol} already has an active open position or pending order",
+                        )
+                        return decision, None
+            except Exception as exc:
+                logger.debug("Per-symbol DB check skipped/fallback: %s", exc)
+
         # ── 4. Open Positions Cap Check ───────────────────────────────────────
         try:
             self.caps.check_open_positions_limit(current_open_positions)

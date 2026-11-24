@@ -332,6 +332,153 @@ def define_mutations(suite: MutationSuite) -> None:
         "INV-10 removed: retry alert disabled",
         "test_invariant_10")
 
+    # ── INV-11: DAILY TRADES CAP (caps.py) ──────────────────────────────────
+    mutate_and_test(suite, "INV-11", "11A", "comparison",
+        caps_file,
+        "if current_daily_trades >= self.max_daily_trades:",
+        "if current_daily_trades > self.max_daily_trades:",
+        "INV-11 comparison: >= -> > (allows 6 daily trades)",
+        "test_invariant_2")
+
+    mutate_and_test(suite, "INV-11", "11B", "constant",
+        caps_file,
+        'else getattr(settings, "MAX_TRADES_PER_DAY", 6)',
+        'else 999',
+        "INV-11 constant: max_daily_trades fallback set to 999",
+        "test_invariant_2")
+
+    mutate_and_test(suite, "INV-11", "11C", "removed_check",
+        caps_file,
+        "if current_daily_trades >= self.max_daily_trades:\n            raise CapBreachError(",
+        "if False:\n            raise CapBreachError(",
+        "INV-11 removed: max daily trades check bypassed",
+        "test_invariant_2")
+
+    # ── INV-12: SECTOR RISK BUDGET (caps.py) ─────────────────────────────────
+    mutate_and_test(suite, "INV-12", "12A", "comparison",
+        caps_file,
+        "if total_sector_risk > max_sector_risk:",
+        "if total_sector_risk > max_sector_risk * 100:",
+        "INV-12 comparison: max_sector_risk threshold scaled by 100",
+        "test_invariant_2")
+
+    mutate_and_test(suite, "INV-12", "12B", "constant",
+        caps_file,
+        "self.max_sector_risk_pct = max_sector_risk_pct or settings.SECTOR_RISK_BUDGET_PCT",
+        "self.max_sector_risk_pct = 99.0",
+        "INV-12 constant: sector_risk_budget_pct set to 99%",
+        "test_invariant_2")
+
+    mutate_and_test(suite, "INV-12", "12C", "removed_check",
+        caps_file,
+        "if total_sector_risk > max_sector_risk:\n            raise CapBreachError(",
+        "if False:\n            raise CapBreachError(",
+        "INV-12 removed: sector risk budget check bypassed",
+        "test_invariant_2")
+
+    # ── INV-13: PROPOSAL VALIDATION & TIME CUTOFF (guard.py) ────────────────
+    mutate_and_test(suite, "INV-13", "13A", "comparison",
+        guard_file,
+        "if check_time >= cutoff_time:",
+        "if check_time > cutoff_time:",
+        "INV-13 comparison: check_time >= cutoff_time inverted",
+        "test_invariant_3")
+
+    mutate_and_test(suite, "INV-13", "13B", "constant",
+        guard_file,
+        'cutoff_time = dt_time(ch, cm)',
+        'cutoff_time = dt_time(23, 59)',
+        "INV-13 constant: cutoff_time 15:00 -> 23:59",
+        "test_invariant_3")
+
+    mutate_and_test(suite, "INV-13", "13C", "removed_check",
+        guard_file,
+        "if check_time >= cutoff_time:\n                reason =",
+        "if False:\n                reason =",
+        "INV-13 removed: cutoff time early return bypassed",
+        "test_invariant_3")
+
+    # ── INV-14: KILL SWITCH CHECK IN GUARD (guard.py) ───────────────────────
+    mutate_and_test(suite, "INV-14", "14A", "comparison",
+        guard_file,
+        "if frozen and not is_exit:",
+        "if not frozen and not is_exit:",
+        "INV-14 comparison: frozen flag check inverted",
+        "test_invariant_4")
+
+    mutate_and_test(suite, "INV-14", "14B", "constant",
+        guard_file,
+        'verdict="REJECTED"',
+        'verdict="APPROVED"',
+        "INV-14 constant: frozen verdict set to APPROVED",
+        "test_invariant_4")
+
+    mutate_and_test(suite, "INV-14", "14C", "removed_check",
+        guard_file,
+        "if frozen and not is_exit:\n            reason = f\"Entry rejected: Trading frozen ({freeze_reason})\"",
+        "if False:\n            reason = f\"Entry rejected: Trading frozen ({freeze_reason})\"",
+        "INV-14 removed: frozen trading check bypassed",
+        "test_invariant_4")
+
+    # ── INV-15: BROKER IDEMPOTENCY LOOKUP (position_manager.py) ──────────────
+    mutate_and_test(suite, "INV-15", "15A", "comparison",
+        pm_file,
+        'if idemp_res and idemp_res.get("accepted"):',
+        'if idemp_res and not idemp_res.get("accepted"):',
+        "INV-15 comparison: accepted status inverted",
+        "test_invariant_12")
+
+    mutate_and_test(suite, "INV-15", "15B", "constant",
+        pm_file,
+        'return True, "Broker exit order already accepted", float(idemp_res.get("fill_price", exit_price))',
+        'return False, "Failed", 0.0',
+        "INV-15 constant: idempotency return marked False",
+        "test_invariant_12")
+
+    mutate_and_test(suite, "INV-15", "15C", "removed_check",
+        pm_file,
+        'if hasattr(self.broker, "check_exit_order_idempotency"):',
+        'if False:  # mutant',
+        "INV-15 removed: idempotency check call bypassed",
+        "test_invariant_12")
+
+    # ── INV-16: STALE QUOTE ACTION DISPATCH (position_manager.py) ────────────
+    mutate_and_test(suite, "INV-16", "16A", "comparison",
+        pm_file,
+        'if stale_action in ("EXIT_MARKET", "EXIT_AT_MARKET"):',
+        'if stale_action not in ("EXIT_MARKET", "EXIT_AT_MARKET"):',
+        "INV-16 comparison: stale exit action condition inverted",
+        "test_invariant_13")
+
+    mutate_and_test(suite, "INV-16", "16B", "constant",
+        pm_file,
+        'reason="EMERGENCY_STALE_QUOTE_EXIT"',
+        'reason="NORMAL_EXIT"',
+        "INV-16 constant: stale quote exit reason tag changed",
+        "test_invariant_13")
+
+    mutate_and_test(suite, "INV-16", "16C", "removed_check",
+        pm_file,
+        'if stale_action in ("EXIT_MARKET", "EXIT_AT_MARKET"):\n                            log.error(',
+        'if False:\n                            log.error(',
+        "INV-16 removed: stale quote emergency exit bypassed",
+        "test_invariant_13")
+
+    # ── INV-17: KILLSWITCH ACTION MONITOR VS FLATTEN (position_manager.py) ───
+    mutate_and_test(suite, "INV-17", "17A", "comparison",
+        pm_file,
+        'if redis_killswitch_active and ks_action == "MONITOR":',
+        'if redis_killswitch_active and ks_action != "MONITOR":',
+        "INV-17 comparison: ks_action == MONITOR inverted",
+        "test_invariant_14")
+
+    mutate_and_test(suite, "INV-17", "17B", "removed_check",
+        pm_file,
+        'if redis_killswitch_active and ks_action == "MONITOR":',
+        'if False:  # mutant',
+        "INV-17 removed: MONITOR policy check bypassed",
+        "test_invariant_14")
+
 
 def main() -> None:
     print("=" * 80)

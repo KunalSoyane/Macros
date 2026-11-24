@@ -388,6 +388,13 @@ class PositionManager:
     # ─────────────────────────────────────────────────────────────────────────
     def scan_open_positions(self) -> None:
         """Scan open positions every 30 seconds for SL, TP, Trailing Stop, and Cutoffs."""
+        # Heartbeat: update timestamp in Redis on EVERY scan iteration regardless of branch
+        if self.r:
+            try:
+                self.r.set("macros:heartbeat:exec", str(int(time.time())), ex=300)
+            except Exception:
+                pass
+
         now_ist = datetime.now(IST)
 
         # 1. Market Hours Check for Equities
@@ -453,12 +460,6 @@ class PositionManager:
         except Exception:
             sq_time = dt_time(15, 20)
         is_eod_panic = now_ist.time() >= sq_time
-        # Heartbeat: update timestamp in Redis on every scan
-        if self.r:
-            try:
-                self.r.set("macros:heartbeat:exec", str(int(time.time())), ex=300)
-            except Exception:
-                pass
 
         manual_panic_flag = os.path.exists(PANIC_FLAG)
         redis_killswitch_active, ks_reason = self.killswitch.is_frozen()

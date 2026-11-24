@@ -201,7 +201,7 @@ class PaperBroker:
                 session.flush()
 
             if side == "BUY":
-                if pos.qty == 0:
+                if not pos.is_open or pos.qty == 0 or pos.side == "FLAT":
                     # New LONG position
                     pos.qty = qty
                     pos.side = "LONG"
@@ -222,15 +222,70 @@ class PaperBroker:
                     if segment == "CRYPTO":
                         pos.liquidation_price = liquidation_price
                         pos.margin_used = margin_used
+                elif pos.side == "SHORT":
+                    # Closing or reducing SHORT position
+                    closing_qty = min(pos.qty, qty)
+                    gross_pnl = round((pos.avg_entry_price - fill_price) * closing_qty, 2)
+                    net_pnl = round(gross_pnl - fee, 2)
+                    pos.realized_pnl = round(pos.realized_pnl + net_pnl, 2)
+                    pos.qty -= closing_qty
+
+                    if pos.qty == 0:
+                        pos.side = "FLAT"
+                        pos.is_open = False
+                        pos.liquidation_price = None
+                        pos.margin_used = 0.0
+
+                    # Record Trade
+                    trade = Trade(
+                        trade_id=f"trd_{uuid.uuid4().hex[:12]}",
+                        symbol=symbol,
+                        product=product,
+                        segment=segment,
+                        side="SHORT",
+                        qty=closing_qty,
+                        leverage=leverage,
+                        entry_price=pos.avg_entry_price,
+                        exit_price=fill_price,
+                        liquidation_price=pos.liquidation_price,
+                        gross_pnl=gross_pnl,
+                        fees=fee,
+                        net_pnl=net_pnl,
+                        exit_reason="MANUAL",
+                        entry_ts=pos.updated_at,
+                        exit_ts=now,
+                    )
+                    session.add(trade)
                 else:
-                    # Add to existing position
+                    # Add to existing LONG position
                     new_qty = pos.qty + qty
                     pos.avg_entry_price = round(
                         ((pos.avg_entry_price * pos.qty) + (fill_price * qty)) / new_qty, 2
                     )
                     pos.qty = new_qty
             else:  # SELL
-                if pos.is_open and pos.qty > 0:
+                if not pos.is_open or pos.qty == 0 or pos.side == "FLAT":
+                    # New SHORT position (intraday MIS or crypto)
+                    pos.qty = qty
+                    pos.side = "SHORT"
+                    pos.avg_entry_price = fill_price
+                    pos.current_price = fill_price
+                    pos.is_open = True
+                    pos.opened_at = now
+                    pos.product = product
+                    pos.segment = segment
+                    pos.leverage = leverage
+                    if signed_order.get("sl") is not None:
+                        # B1: Use re-anchored SL (fill-price-relative) if available
+                        pos.sl_price = reanchored_sl if reanchored_sl is not None else float(signed_order["sl"])
+                    if signed_order.get("tp") is not None:
+                        # B1: Use re-anchored TP (fill-price-relative) if available
+                        pos.tp_price = reanchored_tp if reanchored_tp is not None else float(signed_order["tp"])
+                    # Crypto-specific fields
+                    if segment == "CRYPTO":
+                        pos.liquidation_price = liquidation_price
+                        pos.margin_used = margin_used
+                elif pos.side == "LONG":
                     # Closing or reducing LONG position
                     closing_qty = min(pos.qty, qty)
                     gross_pnl = round((fill_price - pos.avg_entry_price) * closing_qty, 2)
@@ -264,6 +319,13 @@ class PaperBroker:
                         exit_ts=now,
                     )
                     session.add(trade)
+                else:
+                    # Add to existing SHORT position
+                    new_qty = pos.qty + qty
+                    pos.avg_entry_price = round(
+                        ((pos.avg_entry_price * pos.qty) + (fill_price * qty)) / new_qty, 2
+                    )
+                    pos.qty = new_qty
 
             pos.updated_at = now
 
