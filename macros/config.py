@@ -225,6 +225,10 @@ class Settings(BaseSettings):
         default=300.0,
         description="Cooldown in seconds while Kronos circuit breaker is open (skipping HTTP calls).",
     )
+    MAX_DAILY_CANDLE_PCT_CHANGE: float = Field(
+        default=0.25,
+        description="Maximum allowed high-low range fraction for daily bars with volume > 0 (e.g. 0.25 = 25%).",
+    )
 
     # ─────────────────────────────────────────────────────────────────────────
     # HARD CAPS  (stated by owner or proposed; never modified by the learner)
