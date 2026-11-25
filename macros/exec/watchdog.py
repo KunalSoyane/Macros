@@ -33,6 +33,14 @@ logger = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 OUTAGE_FLAG_KEY = "macros:watchdog:exec_outage_active"
 
+# In-memory state for Redis connectivity outage dedup (cannot store in Redis when Redis is down)
+_redis_outage_state: dict[str, bool] = {"active": False}
+
+
+def reset_redis_outage_state() -> None:
+    """Reset in-memory Redis outage dedup state (primarily for tests)."""
+    _redis_outage_state["active"] = False
+
 
 def is_market_hours_with_grace(dt: datetime | None = None) -> bool:
     """Return True if current time is within market hours + 5 minutes grace (Mon-Fri 09:10 - 15:35 IST)."""
@@ -63,21 +71,50 @@ def check_exec_heartbeat(
     """
     Check if macros-exec heartbeat is present and fresh.
     Returns (healthy: bool, status_msg: str).
+    Never raises on Redis errors; sends ONE deduped alert on Redis failure and a recovery alert when restored.
     """
-    r = redis_client or get_redis_client()
     alt = alerter or DiscordAlerter()
     now_dt = current_time or datetime.now(timezone.utc)
 
-    if not r:
-        msg = "Redis connection failed; cannot verify macros-exec heartbeat."
-        return False, msg
+    try:
+        r = redis_client or get_redis_client()
+        if not r:
+            raise ConnectionError("get_redis_client() returned None")
+        r.ping()
+        raw_ts = r.get("macros:heartbeat:exec")
+        outage_was_active = r.get(OUTAGE_FLAG_KEY) in ("1", b"1")
+    except Exception as exc:
+        err_msg = f"watchdog cannot read Redis: {exc}"
+        logger.error(err_msg)
+        if not _redis_outage_state["active"]:
+            _redis_outage_state["active"] = True
+            try:
+                alt.send_alert(
+                    title="🚨 CRITICAL: watchdog cannot read Redis",
+                    description=err_msg,
+                    color=0xE74C3C,
+                )
+            except Exception as alert_exc:
+                logger.warning("Failed to send Redis error alert: %s", alert_exc)
+        return False, err_msg
+
+    # Redis read succeeded — if recovering from a Redis outage, send recovery alert
+    if _redis_outage_state["active"]:
+        _redis_outage_state["active"] = False
+        try:
+            alt.send_alert(
+                title="✅ RECOVERED: watchdog Redis connection restored",
+                description="watchdog can read Redis again and resumed monitoring macros-exec heartbeat.",
+                color=0x2ECC71,
+            )
+        except Exception as alert_exc:
+            logger.warning("Failed to send Redis recovery alert: %s", alert_exc)
 
     # Determine whether watchdog should alert
     in_market = is_market_hours_with_grace(now_dt)
     n_open = get_open_positions_count() if open_positions is None else open_positions
     should_alert = in_market or (n_open > 0)
 
-    raw_ts = r.get("macros:heartbeat:exec")
     is_missing = not raw_ts
     age = 0.0
 
@@ -109,21 +146,19 @@ def check_exec_heartbeat(
 
         if should_alert:
             # Alert Dedup: Send at most one alert per outage
-            already_alerted = r.get(OUTAGE_FLAG_KEY) in ("1", b"1")
-            if not already_alerted:
-                try:
+            try:
+                if not outage_was_active:
                     alt.send_alert(
                         title=failure_title,
                         description=full_desc,
                         color=0xE74C3C,
                     )
                     r.set(OUTAGE_FLAG_KEY, "1", ex=86400)
-                except Exception as exc:
-                    logger.warning("Failed to send outage alert: %s", exc)
+            except Exception as exc:
+                logger.warning("Failed to send outage alert: %s", exc)
         return False, full_desc
 
     # Heartbeat is Healthy: Check if recovering from a previous outage
-    outage_was_active = r.get(OUTAGE_FLAG_KEY) in ("1", b"1")
     if outage_was_active:
         try:
             alt.send_alert(
@@ -147,14 +182,26 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.loop:
-        print(f"Starting macros-exec watchdog daemon (interval={args.interval}s, max_age={args.max_age}s)...")
+        print(f"Starting macros-exec watchdog daemon (interval={args.interval}s, max_age={args.max_age}s)...", flush=True)
+        consecutive_errors = 0
         while True:
-            healthy, status_msg = check_exec_heartbeat(max_age_sec=args.max_age)
-            print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}")
-            time.sleep(args.interval)
+            try:
+                healthy, status_msg = check_exec_heartbeat(max_age_sec=args.max_age)
+                print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}", flush=True)
+                if "watchdog cannot read Redis" in status_msg:
+                    consecutive_errors += 1
+                    sleep_sec = min(300, args.interval * (2 ** min(consecutive_errors - 1, 4)))
+                else:
+                    consecutive_errors = 0
+                    sleep_sec = args.interval
+            except Exception as exc:
+                consecutive_errors += 1
+                sleep_sec = min(300, args.interval * (2 ** min(consecutive_errors - 1, 4)))
+                print(f"[ERROR] Watchdog loop exception (backing off {sleep_sec}s): {exc}", flush=True)
+            time.sleep(sleep_sec)
     else:
         healthy, status_msg = check_exec_heartbeat(max_age_sec=args.max_age)
-        print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}")
+        print(f"[{'HEALTHY' if healthy else 'CRITICAL'}] {status_msg}", flush=True)
         sys.exit(0 if healthy else 1)
 
 

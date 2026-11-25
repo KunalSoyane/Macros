@@ -79,6 +79,7 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
+    env_file: .env
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
@@ -420,8 +421,10 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
+    env_file: .env
     environment:
       TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
@@ -430,7 +433,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-    command: ["python", "-m", "exec.watchdog", "--loop", "--interval", "30", "--max-age", "120"]
+    command: ["python", "-u", "-m", "exec.watchdog", "--loop", "--interval", "30", "--max-age", "120"]
 
   # ── kronos (optional ML signal) ──────────────────────────────────────────────
   kronos:

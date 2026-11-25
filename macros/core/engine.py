@@ -197,6 +197,7 @@ class TradingEngine:
         ]
         self.risk_guard = RemoteRiskGuardClient()
         self.r = get_redis_client()
+        self.redis_failure_count: int = 0
         self.alerter = DiscordAlerter()
         from exec.broker_factory import get_broker
         self.broker = get_broker(redis_client=self.r, alerter=self.alerter)
@@ -745,6 +746,47 @@ class TradingEngine:
         logger.info("══════════════════════════════════════════════════════════════════════")
         logger.info("▶ STARTING AUTONOMOUS DECISION CYCLE: %s", cycle_id)
         logger.info("══════════════════════════════════════════════════════════════════════")
+
+        # ── Redis pre-flight check (ping + freeze/kill-switch read before scanning) ──
+        try:
+            if self.r is None:
+                raise ConnectionError("Redis client is None")
+            self.r.ping()
+            _ = self.r.get(DATA_FEED_FREEZE_KEY)
+            _ = self.r.get(LOSS_LIMIT_FREEZE_KEY)
+            _ = self.r.get(GLOBAL_FREEZE_KEY)
+            _ = self.r.get("macros:kill_switch")
+            _ = self.r.get("macros:freeze:ip_mismatch")
+            self.redis_failure_count = 0
+        except Exception as redis_exc:
+            self.redis_failure_count = getattr(self, "redis_failure_count", 0) + 1
+            logger.error(
+                "🚨 Redis pre-flight failed at start of cycle %s (redis_failure_count=%d): %s — aborting cycle fast",
+                cycle_id,
+                self.redis_failure_count,
+                redis_exc,
+            )
+            try:
+                self.alerter.send_alert(
+                    title="🚨 Core Cycle Aborted — Redis Pre-flight Failed",
+                    description=(
+                        f"Cycle {cycle_id} aborted before symbol scan due to Redis error "
+                        f"(consecutive failures={self.redis_failure_count}): {redis_exc}"
+                    ),
+                    color=0xE74C3C,
+                )
+            except Exception as alert_exc:
+                logger.debug("Failed sending Redis pre-flight alert: %s", alert_exc)
+            return {
+                "cycle_id": cycle_id,
+                "status": "FAILED",
+                "reason": f"Redis pre-flight failed: {redis_exc}",
+                "proposals_generated": 0,
+                "proposals_enriched": 0,
+                "proposals_selected": 0,
+                "orders_approved": 0,
+                "duration_sec": round(time.time() - cycle_start, 3),
+            }
 
         # B3: Ingest latest learned parameters
         self.refresh_strategies_from_db()
