@@ -76,13 +76,13 @@ def test_core_run_cycle_aborts_fast_on_redis_auth_error(caplog):
 
 
 def test_no_config_drift_across_compose_services():
-    """Item 5: All trading/risk/strategy services share .env via env_file and have no conflicting overrides."""
+    """Item 5: All trading/risk/strategy services share .env config and macros-core isolates RISK_SIGNING_KEY."""
     compose_path = Path(__file__).resolve().parent.parent / "docker-compose.yml"
     data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     services = data.get("services", {})
 
-    required_services = ["macros-core", "macros-learner", "risk-guard", "macros-exec", "dashboard"]
-    for svc in required_services:
+    # Services that use env_file: .env directly
+    for svc in ["macros-learner", "risk-guard", "macros-exec", "dashboard", "exec-watchdog"]:
         assert svc in services, f"Missing service {svc} in docker-compose.yml"
         env_file = services[svc].get("env_file")
         if isinstance(env_file, list):
@@ -90,5 +90,8 @@ def test_no_config_drift_across_compose_services():
         else:
             assert env_file == ".env", f"{svc} must set env_file: .env to prevent config drift"
 
-    # Also ensure exec-watchdog uses env_file: .env
-    assert services["exec-watchdog"].get("env_file") in (".env", [".env"])
+    # macros-core must NOT use env_file: .env (RISK_SIGNING_KEY isolation) and must pass shared risk/strategy vars
+    core_env = services["macros-core"].get("environment", {})
+    assert "env_file" not in services["macros-core"], "macros-core must not mount env_file: .env (RISK_SIGNING_KEY isolation)"
+    for key in ["MULTIDAY_ENABLED", "KRONOS_SCORE_INFLUENCE_CAP", "START_CAPITAL_INR", "DAILY_LOSS_LIMIT_INR", "EQUITY_FLOOR_INR"]:
+        assert key in core_env, f"macros-core must pass {key} from .env"

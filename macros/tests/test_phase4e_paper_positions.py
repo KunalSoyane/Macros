@@ -88,13 +88,19 @@ def test_per_symbol_guard_blocks_duplicate_entry_with_open_position():
         "open_symbols": ["TATASTEEL", "RELIANCE"],  # TATASTEEL is already open!
     }
 
-    decision, signed_order = guard.process_proposal(
-        proposal=proposal,
-        current_equity=10000.0,
-        current_daily_pnl=0.0,
-        current_open_positions=1,
-        available_cash=8000.0,
-    )
+    with patch("risk_guard.guard.settings") as mock_settings:
+        mock_settings.ENTRY_CUTOFF_IST = "23:59"
+        mock_settings.DAILY_LOSS_LIMIT_INR = 1000.0
+        mock_settings.EQUITY_FLOOR_INR = 8000.0
+        mock_settings.MAX_OPEN_POSITIONS = 3
+        mock_settings.MAX_TRADES_PER_DAY = 6
+        decision, signed_order = guard.process_proposal(
+            proposal=proposal,
+            current_equity=10000.0,
+            current_daily_pnl=0.0,
+            current_open_positions=1,
+            available_cash=8000.0,
+        )
 
     assert decision.verdict == "REJECTED"
     assert signed_order is None
@@ -119,7 +125,12 @@ def test_per_symbol_guard_blocks_duplicate_entry_with_pending_order():
         # open_symbols omitted to test DB fallback query
     }
 
-    with patch("core.data.db.get_db_session") as mock_db:
+    with patch("core.data.db.get_db_session") as mock_db, patch("risk_guard.guard.settings") as mock_settings:
+        mock_settings.ENTRY_CUTOFF_IST = "23:59"
+        mock_settings.DAILY_LOSS_LIMIT_INR = 1000.0
+        mock_settings.EQUITY_FLOOR_INR = 8000.0
+        mock_settings.MAX_OPEN_POSITIONS = 3
+        mock_settings.MAX_TRADES_PER_DAY = 6
         mock_session = MagicMock()
         # No open position
         mock_session.query.return_value.filter.return_value.first.side_effect = [

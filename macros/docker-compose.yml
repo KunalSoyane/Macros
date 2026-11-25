@@ -79,11 +79,14 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
-    env_file: .env
+    # NOTE: Do NOT use env_file: .env here — RISK_SIGNING_KEY must NEVER enter macros-core.
+    # All shared config vars are explicitly substituted from .env below.
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
       LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      MULTIDAY_ENABLED: ${MULTIDAY_ENABLED:-true}
+      KRONOS_SCORE_INFLUENCE_CAP: ${KRONOS_SCORE_INFLUENCE_CAP:-0.15}
       STRATEGY_ORB_ENABLED: ${STRATEGY_ORB_ENABLED:-false}
       STRATEGY_VWAP_PULLBACK_ENABLED: ${STRATEGY_VWAP_PULLBACK_ENABLED:-true}
       STRATEGY_GAP_AND_GO_ENABLED: ${STRATEGY_GAP_AND_GO_ENABLED:-false}
