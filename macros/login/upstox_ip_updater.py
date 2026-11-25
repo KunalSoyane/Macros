@@ -86,8 +86,11 @@ def should_trigger_ip_check(force: bool = False) -> tuple[bool, str]:
 
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
 
-    # Check 1: Is current public IP different from whitelisted IP?
-    whitelisted = settings.UPSTOX_WHITELISTED_IP.strip()
+    # Check 1: Is current public IP different from effective whitelisted IP (Redis -> .env)?
+    from login.ip_guard import get_effective_whitelisted_ip
+    from login.upstox_login import get_redis_client
+
+    whitelisted = get_effective_whitelisted_ip(get_redis_client())
     if whitelisted and whitelisted not in ("0.0.0.0", "127.0.0.1", ""):
         try:
             current_ip = get_current_public_ip()
@@ -264,13 +267,7 @@ def _sync_local_ip_config(new_ip: str, redis_client: Any = None) -> None:
         except Exception as exc:
             logger.warning("Failed to store effective IP in Redis: %s", exc)
 
-    # Safe in-memory update avoiding frozen Pydantic Settings error
-    try:
-        object.__setattr__(settings, "UPSTOX_WHITELISTED_IP", new_ip)
-    except Exception:
-        pass
-
-    # Update .env
+    # Update .env (no object.__setattr__ mutation; readers use get_effective_whitelisted_ip(redis))
     try:
         set_key(str(ENV_FILE_PATH), "UPSTOX_WHITELISTED_IP", new_ip)
         logger.info("Updated UPSTOX_WHITELISTED_IP=%s in %s", new_ip, ENV_FILE_PATH)

@@ -56,8 +56,10 @@ def check_live_prerequisites(
     if not getattr(settings, "LIVE_PHASE_L_CONFIRMED", False):
         reasons.append("LIVE_PHASE_L_CONFIRMED is False")
 
-    # 4. IP Whitelist check
-    whitelisted_ip = str(getattr(settings, "UPSTOX_WHITELISTED_IP", "")).strip()
+    # 4. IP Whitelist check (reads effective IP from Redis -> settings fallback)
+    from login.ip_guard import get_effective_whitelisted_ip
+
+    whitelisted_ip = get_effective_whitelisted_ip()
     if not whitelisted_ip or whitelisted_ip in ("0.0.0.0", "127.0.0.1", "localhost"):
         reasons.append(f"UPSTOX_WHITELISTED_IP is placeholder ({whitelisted_ip})")
     else:

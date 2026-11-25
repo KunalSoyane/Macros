@@ -92,7 +92,10 @@ class UpstoxLiveBroker:
         try:
             whitelisted = check_ip_whitelist(redis_client=self.r)
             if not whitelisted:
-                err_msg = f"Public IP does not match UPSTOX_WHITELISTED_IP={settings.UPSTOX_WHITELISTED_IP}. Live trading frozen."
+                from login.ip_guard import get_effective_whitelisted_ip
+
+                eff_ip = get_effective_whitelisted_ip(redis_client=self.r)
+                err_msg = f"Public IP does not match UPSTOX_WHITELISTED_IP={eff_ip}. Live trading frozen."
                 logger.critical(err_msg)
                 raise RuntimeError(err_msg)
         except Exception as exc:

@@ -222,6 +222,10 @@ class PaperBroker:
                     if segment == "CRYPTO":
                         pos.liquidation_price = liquidation_price
                         pos.margin_used = margin_used
+                    logger.info(
+                        "Position opened: %s %s qty=%d entry=%.4f sl=%s tp=%s",
+                        symbol, pos.side, pos.qty, pos.avg_entry_price, pos.sl_price, pos.tp_price,
+                    )
                 elif pos.side == "SHORT":
                     # Closing or reducing SHORT position
                     closing_qty = min(pos.qty, qty)
@@ -235,6 +239,7 @@ class PaperBroker:
                         pos.is_open = False
                         pos.liquidation_price = None
                         pos.margin_used = 0.0
+                        logger.info("Position closed: %s side=SHORT net_pnl=%.2f", symbol, net_pnl)
 
                     # Record Trade
                     trade = Trade(
@@ -285,6 +290,10 @@ class PaperBroker:
                     if segment == "CRYPTO":
                         pos.liquidation_price = liquidation_price
                         pos.margin_used = margin_used
+                    logger.info(
+                        "Position opened: %s %s qty=%d entry=%.4f sl=%s tp=%s",
+                        symbol, pos.side, pos.qty, pos.avg_entry_price, pos.sl_price, pos.tp_price,
+                    )
                 elif pos.side == "LONG":
                     # Closing or reducing LONG position
                     closing_qty = min(pos.qty, qty)
@@ -298,6 +307,7 @@ class PaperBroker:
                         pos.is_open = False
                         pos.liquidation_price = None
                         pos.margin_used = 0.0
+                        logger.info("Position closed: %s side=LONG net_pnl=%.2f", symbol, net_pnl)
 
                     # Record Trade
                     trade = Trade(
