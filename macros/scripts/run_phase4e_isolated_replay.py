@@ -32,7 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.data.audit_guard import enforce_test_environment
 
 TEST_DB_URL = "postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros_test"
-TEST_REDIS_URL = "redis://:REDACTED_REDIS_PWa3857a6dc73e39ee6b52fb309ba9@redis:6379/1"
+_redis_pw = os.environ.get("REDIS_PASSWORD", "")
+TEST_REDIS_URL = f"redis://:{_redis_pw}@redis:6379/1"
 
 os.environ["DATABASE_URL"] = TEST_DB_URL
 os.environ["REDIS_DB"] = "1"
