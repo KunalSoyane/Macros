@@ -75,7 +75,18 @@ class MomentumStrategy(BaseStrategy):
         rsi_ok_sell = snapshot.rsi_14 < (100 - self.rsi_min)
         bearish_regime = regime.regime_label in ("BEARISH_TREND", "RISK_OFF")
 
+        # ── Optional symmetric BUY regime gate (default OFF) ─────────────────
+        buy_regime_gate_active = False
+        try:
+            from config import settings as _s
+            buy_regime_gate_active = getattr(_s, "MOMENTUM_BUY_REGIME_GATE", False)
+        except Exception:
+            pass
+        bullish_regime = regime.regime_label in ("BULLISH_TREND", "RISK_ON")
         if bullish_ema and above_vwap and rsi_ok_buy:
+            if buy_regime_gate_active and not bullish_regime:
+                self.last_reject = "buy_regime_gate"
+                return None
             side = "BUY"
         elif bearish_ema and below_vwap and rsi_ok_sell and bearish_regime:
             side = "SELL"

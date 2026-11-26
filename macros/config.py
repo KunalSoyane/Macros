@@ -107,6 +107,13 @@ class Settings(BaseSettings):
         default=True,
         description="Enable Momentum strategy.",
     )
+    MOMENTUM_BUY_REGIME_GATE: bool = Field(
+        default=False,
+        description=(
+            "Phase 4i Item 8: When True, Momentum BUY requires BULLISH_TREND regime "
+            "(symmetric with the SELL regime gate). Default off — do not enable in production."
+        ),
+    )
     STRATEGY_BREAKOUT_ENABLED: bool = Field(
         default=True,
         description="Enable Breakout strategy.",
