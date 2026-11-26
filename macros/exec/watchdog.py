@@ -23,6 +23,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from config import validate_required_startup_env
 from core.alerts.discord import DiscordAlerter
 from core.data.db import get_db_session
 from core.data.models import Position
@@ -182,6 +183,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.loop:
+        validate_required_startup_env()
+        print("validate_required_startup_env OK (watchdog)", flush=True)
         print(f"Starting macros-exec watchdog daemon (interval={args.interval}s, max_age={args.max_age}s)...", flush=True)
         consecutive_errors = 0
         while True:

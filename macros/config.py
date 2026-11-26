@@ -810,6 +810,9 @@ def validate_required_startup_env(
         raise RuntimeError(
             f"Startup aborted: missing required environment variable(s): {', '.join(missing)}"
         )
+    logging.getLogger(__name__).info(
+        "validate_required_startup_env OK (%d required vars present)", len(required_vars)
+    )
 
 
 

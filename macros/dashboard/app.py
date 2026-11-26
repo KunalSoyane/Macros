@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from redis import Redis
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from dashboard.auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
@@ -47,6 +47,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_required_startup_env()
     logger.info("dashboard starting — env=%s", settings.MACROS_ENV)
     logger.info("config: %s", log_startup_config())
     yield

@@ -81,6 +81,8 @@ def run_once(force: bool = True) -> None:
 
 def main() -> None:
     fire_now = "--now" in sys.argv
+    from config import validate_required_startup_env
+    validate_required_startup_env()
     log.info("ip-cron starting. fire_now=%s", fire_now)
 
     if fire_now:

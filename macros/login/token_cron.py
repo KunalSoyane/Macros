@@ -162,6 +162,8 @@ def main() -> None:
         return  # unreachable
 
     force = "--force" in args
+    from config import validate_required_startup_env
+    validate_required_startup_env()
     log.info("token-cron starting. force=%s", force)
 
     _ensure_state_dir()
