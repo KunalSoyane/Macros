@@ -12,7 +12,7 @@ from datetime import datetime
 import logging
 import sys
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from core.data.db import get_db_session
 from core.engine import TradingEngine
 from login.upstox_login import get_redis_client
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     configure_logging_redaction(service_name="core")
+    validate_required_startup_env()
 
     logger.info("macros-core starting")
     logger.info("config: %s", log_startup_config())

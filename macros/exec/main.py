@@ -11,7 +11,7 @@ import asyncio
 import logging
 import sys
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from core.data.db import get_db_session
 from login.upstox_login import get_redis_client
 from utils.logging_filter import configure_logging_redaction
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     configure_logging_redaction(service_name="exec")
+    validate_required_startup_env()
 
     logger.info("macros-exec starting")
     logger.info("config: %s", log_startup_config())

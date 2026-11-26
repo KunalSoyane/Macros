@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from risk_guard.guard import RiskGuard
 from utils.logging_filter import configure_logging_redaction
 
@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging_redaction(service_name="risk-guard")
+    validate_required_startup_env()
     logger.info("risk-guard starting")
     logger.info("config: %s", log_startup_config())
     _ = settings.RISK_SIGNING_KEY.get_secret_value()

@@ -786,4 +786,30 @@ TF_COOLDOWN_DAYS = settings.TF_COOLDOWN_DAYS
 ACTIVE_QUOTE_MAX_AGE_SEC = settings.ACTIVE_QUOTE_MAX_AGE_SEC
 LIVE_PHASE_L_CONFIRMED = getattr(settings, "LIVE_PHASE_L_CONFIRMED", False)
 
+REQUIRED_STARTUP_ENV_VARS: tuple[str, ...] = (
+    "MACROS_ENV",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "REDIS_PASSWORD",
+    "START_CAPITAL_INR",
+    "DAILY_LOSS_LIMIT_INR",
+    "EQUITY_FLOOR_INR",
+)
+
+
+def validate_required_startup_env(
+    required_vars: tuple[str, ...] = REQUIRED_STARTUP_ENV_VARS,
+    environ: dict[str, str] | None = None,
+) -> None:
+    """Fail fast at service startup if any required environment variable is missing or empty."""
+    import os
+
+    env_map = os.environ if environ is None else environ
+    missing = [var for var in required_vars if not str(env_map.get(var, "")).strip()]
+    if missing:
+        raise RuntimeError(
+            f"Startup aborted: missing required environment variable(s): {', '.join(missing)}"
+        )
+
+
 

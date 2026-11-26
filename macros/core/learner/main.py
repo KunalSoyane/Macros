@@ -13,7 +13,7 @@ import signal
 import sys
 from typing import Any
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from core.learner.orchestrator import LearnerOrchestrator
 from core.learner.scheduler import PostMarketScheduler
 from utils.logging_filter import configure_logging_redaction
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     configure_logging_redaction(service_name="learner")
+    validate_required_startup_env()
 
     logger.info("macros-learner starting")
     logger.info("config: %s", log_startup_config())
