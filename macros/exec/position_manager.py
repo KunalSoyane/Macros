@@ -392,7 +392,7 @@ class PositionManager:
         if self.r:
             try:
                 self.r.set("macros:heartbeat:exec", str(int(time.time())), ex=300)
-                log.info("Heartbeat written: macros:heartbeat:exec")
+                log.debug("Heartbeat written: macros:heartbeat:exec")
             except Exception:
                 pass
 
