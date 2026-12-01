@@ -4,10 +4,12 @@ core/data/client_upstox.py — Upstox market data client for historical and intr
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+import json
 import logging
 import time
 from typing import Any
+import zoneinfo
 
 import httpx
 import redis
@@ -52,6 +54,8 @@ class UpstoxDataClient:
     def __init__(self, redis_client: redis.Redis | None = None) -> None:
         self.redis_client = redis_client or get_redis_client()
         self.validator = CandleValidator()
+        self._timings_cache: dict[str, list[dict[str, Any]]] = {}
+        self._holidays_cache: tuple[str, list[dict[str, Any]]] | None = None
 
     def _get_with_retry(
         self,
@@ -252,6 +256,83 @@ class UpstoxDataClient:
             return self._generate_synthetic_historical_candles(symbol, now - timedelta(days=1), now)
 
         return []
+
+    def fetch_market_holidays(self) -> list[dict[str, Any]]:
+        """Fetch Upstox market holidays (GET /v2/market/holidays), cached per IST day."""
+        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+        today_str = datetime.now(timezone.utc).astimezone(ist).date().isoformat()
+        if self._holidays_cache and self._holidays_cache[0] == today_str:
+            return self._holidays_cache[1]
+        token = self.get_access_token()
+        if not token or token.startswith("paper_"):
+            return []
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            resp = self._get_with_retry(f"{UPSTOX_V2_BASE}/market/holidays", headers, "MARKET_HOLIDAYS", timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json().get("data", []) or []
+                self._holidays_cache = (today_str, data)
+                return data
+        except Exception as exc:
+            logger.debug("Upstox market/holidays error: %s", exc)
+        return []
+
+    def fetch_market_timings(self, session_date: date) -> list[dict[str, Any]] | None:
+        """Fetch Upstox market timings for a date (GET /v2/market/timings/{date}), cached."""
+        d_str = session_date.isoformat()
+        if d_str in self._timings_cache:
+            return self._timings_cache[d_str]
+        token = self.get_access_token()
+        if not token or token.startswith("paper_"):
+            return None
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            resp = self._get_with_retry(
+                f"{UPSTOX_V2_BASE}/market/timings/{d_str}", headers, f"TIMINGS_{d_str}", timeout=10.0
+            )
+            if resp.status_code == 200:
+                data = resp.json().get("data", []) or []
+                self._timings_cache[d_str] = data
+                return data
+        except Exception as exc:
+            logger.debug("Upstox market/timings/%s error: %s", d_str, exc)
+        return None
+
+    def fetch_market_status(self, exchange: str = "NSE") -> dict[str, Any] | None:
+        """Fetch live exchange status (GET /v2/market/status/{exchange})."""
+        token = self.get_access_token()
+        if not token or token.startswith("paper_"):
+            return None
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            resp = self._get_with_retry(
+                f"{UPSTOX_V2_BASE}/market/status/{exchange}", headers, f"STATUS_{exchange}", timeout=10.0
+            )
+            if resp.status_code == 200:
+                return resp.json().get("data")
+        except Exception as exc:
+            logger.debug("Upstox market/status/%s error: %s", exchange, exc)
+        return None
+
+    def is_regular_nse_session(self, session_date: date) -> bool | None:
+        """
+        Return True if session_date is a regular NSE equity session (opens 09:15 IST, >= 360 min),
+        False if holiday/weekend/special short session (e.g. Muhurat), or None if API unavailable.
+        """
+        timings = self.fetch_market_timings(session_date)
+        if timings is None:
+            return None
+        nse_entry = next((t for t in timings if str(t.get("exchange", "")).upper() == "NSE"), None)
+        if not nse_entry:
+            return False
+        start_ms = nse_entry.get("start_time")
+        end_ms = nse_entry.get("end_time")
+        if not start_ms or not end_ms:
+            return False
+        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+        start_ist = datetime.fromtimestamp(float(start_ms) / 1000.0, tz=timezone.utc).astimezone(ist)
+        duration_min = (float(end_ms) - float(start_ms)) / 60000.0
+        return start_ist.hour == 9 and start_ist.minute == 15 and duration_min >= 360.0
 
     def _generate_synthetic_historical_candles(
         self,

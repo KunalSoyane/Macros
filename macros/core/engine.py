@@ -606,10 +606,16 @@ class TradingEngine:
             logger.warning("Could not refresh strategy parameters from DB: %s (keeping current instances)", exc)
 
     @staticmethod
-    def _filter_valid_warmup_candles(candles: list[CandleData], today_ist_date: Any) -> list[CandleData]:
+    def _filter_valid_warmup_candles(
+        candles: list[CandleData],
+        today_ist_date: Any,
+        session_checker: Any = None,
+    ) -> list[CandleData]:
         """
-        Exclude prior sessions from warmup that do not open at 09:15 IST or have fewer than 375 1m bars
-        (e.g., special Muhurat trading sessions). Today's candles are always preserved.
+        Exclude prior sessions from warmup that are holidays or special/short sessions
+        (e.g., Muhurat trading). Prefers Upstox market/timings API via session_checker(date);
+        falls back to bar-count heuristic (09:15 IST open and >= 375 1m bars) when offline.
+        Today's candles are always preserved.
         """
         if not candles:
             return []
@@ -624,8 +630,15 @@ class TradingEngine:
             if d == today_ist_date:
                 valid.extend(day_bars)
             else:
+                verdict = session_checker(d) if callable(session_checker) else None
+                if verdict is True:
+                    valid.extend(day_bars)
+                    continue
+                if verdict is False:
+                    logger.debug("Warmup: excluded holiday/special session %s via Upstox market timings API", d)
+                    continue
                 first_bar_ist = day_bars[0].ts.astimezone(IST) if day_bars[0].ts.tzinfo else day_bars[0].ts.replace(tzinfo=timezone.utc).astimezone(IST)
-                # Regular trading session check: must open at 09:15 IST and have >= 375 1m bars
+                # Fallback heuristic: must open at 09:15 IST and have >= 375 1m bars
                 if first_bar_ist.hour == 9 and first_bar_ist.minute == 15 and len(day_bars) >= 375:
                     valid.extend(day_bars)
                 else:
@@ -636,14 +649,25 @@ class TradingEngine:
         return sorted(valid, key=lambda c: c.ts)
 
     @staticmethod
-    def _get_trading_days_lookback(n_sessions: int = 5, ref_dt: datetime | None = None) -> datetime:
-        """Return UTC datetime for 09:15 IST n_sessions regular trading sessions ago (skipping weekends)."""
+    def _get_trading_days_lookback(
+        n_sessions: int = 5,
+        ref_dt: datetime | None = None,
+        session_checker: Any = None,
+    ) -> datetime:
+        """Return UTC datetime for 09:15 IST n_sessions regular trading sessions ago (skipping weekends/holidays)."""
         ref = (ref_dt or datetime.now(timezone.utc)).astimezone(IST)
         curr = ref.date()
         sessions = 0
-        while sessions < n_sessions:
+        guard = 0
+        while sessions < n_sessions and guard < 60:
+            guard += 1
             curr -= timedelta(days=1)
-            if curr.weekday() < 5:  # Monday to Friday
+            verdict = session_checker(curr) if callable(session_checker) else None
+            if verdict is True:
+                sessions += 1
+            elif verdict is False:
+                continue
+            elif curr.weekday() < 5:  # Fallback: Monday to Friday
                 sessions += 1
         return datetime(curr.year, curr.month, curr.day, 9, 15, 0, tzinfo=IST).astimezone(timezone.utc)
 
@@ -972,7 +996,10 @@ class TradingEngine:
                 )
                 if len(resampled_check) < 51:
                     now_hist = datetime.now(timezone.utc)
-                    from_date_hist = self._get_trading_days_lookback(n_sessions=5, ref_dt=now_hist)
+                    session_checker = getattr(self.upstox_client, "is_regular_nse_session", None)
+                    from_date_hist = self._get_trading_days_lookback(
+                        n_sessions=5, ref_dt=now_hist, session_checker=session_checker
+                    )
                     hist_candles = self.upstox_client.fetch_historical_candles(
                         instrument_key=None,
                         symbol=sym,
@@ -986,9 +1013,11 @@ class TradingEngine:
                         by_ts[c.ts] = c
                     raw_candles = sorted(by_ts.values(), key=lambda c: c.ts)
 
-                    # Exclude special/short prior sessions from warmup (not opening 09:15 IST or <375 1m bars)
+                    # Exclude holiday/special/short prior sessions via Upstox market timings API (fallback: bar count)
                     today_ist = datetime.now(timezone.utc).astimezone(IST).date()
-                    raw_candles = self._filter_valid_warmup_candles(raw_candles, today_ist)
+                    raw_candles = self._filter_valid_warmup_candles(
+                        raw_candles, today_ist, session_checker=session_checker
+                    )
                     logger.debug(
                         "run_cycle: supplemented intraday with historical for %s — valid 1m bars after warmup filter: %d",
                         sym,
