@@ -357,6 +357,10 @@ class Settings(BaseSettings):
         default=10.0,
         description="Timeout for order placement and fill polling at Upstox.",
     )
+    UPSTOX_WS_FEED_ENABLED: bool = Field(
+        default=False,
+        description="Optional Upstox V3 WebSocket market data feed (default OFF; REST path remains primary).",
+    )
 
     # LLM influence ceiling
     LLM_SCORE_INFLUENCE_CAP: float = Field(
