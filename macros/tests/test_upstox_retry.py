@@ -90,3 +90,41 @@ def test_timeout_retries_bounded_then_raises_unreachable():
 
     assert mock_http.get.call_count == 3
     assert [c.args[0] for c in mock_sleep.call_args_list] == [0.5, 1.0]
+
+
+def test_feed_failure_warning_includes_status_body_attempt_endpoint(caplog):
+    """S0.3: Market data feed failed / empty warning includes HTTP status, redacted body prefix, attempt, endpoint."""
+    import logging
+    from core.engine import TradingEngine
+
+    client = UpstoxDataClient(redis_client=MagicMock(get=MagicMock(return_value="live_tok")))
+    secret_body = '{"status":"error","msg":"Bearer supersecrettoken12345 failed ' + ("x" * 250) + '"}'
+    r500 = _make_resp(500, json_body={"status": "error"})
+    r500.text = secret_body
+
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.get.return_value = r500
+
+    with patch("core.data.client_upstox.httpx.Client", return_value=mock_http), \
+         patch("core.data.client_upstox.time.sleep"):
+        candles = client.fetch_intraday_candles(instrument_key="NSE_EQ|INE00YI01010", symbol="OLAELEC")
+
+    assert candles == []
+    meta = client.get_last_fetch_meta("OLAELEC")
+    assert meta["http_status"] == 500
+    assert meta["attempt"] == 3
+    assert "/v2/historical-candle/intraday/NSE_EQ|INE00YI01010/1minute" in meta["endpoint"]
+    assert "supersecrettoken12345" not in meta["body_prefix"]
+    assert "<REDACTED>" in meta["body_prefix"]
+    assert len(meta["body_prefix"]) <= 200
+
+    # Verify engine warning format
+    with caplog.at_level(logging.WARNING):
+        logging.getLogger("core.engine").warning(
+            "Market data feed failed / empty for %s in %s mode (status=%s, attempt=%s, endpoint=%s, body=%r) — skipping symbol",
+            "OLAELEC", "paper", meta["http_status"], meta["attempt"], meta["endpoint"], meta["body_prefix"],
+        )
+    assert "status=500" in caplog.text
+    assert "attempt=3" in caplog.text
+    assert "endpoint=https://api.upstox.com/v2/historical-candle/intraday/" in caplog.text

@@ -1028,7 +1028,16 @@ class TradingEngine:
                     feed_failures += 1
                     if first_failed_sym is None:
                         first_failed_sym = sym
-                    logger.warning("Market data feed failed / empty for %s in %s mode — skipping symbol", sym, settings.MACROS_ENV)
+                    meta = getattr(self.upstox_client, "get_last_fetch_meta", lambda _s: {})(sym)
+                    logger.warning(
+                        "Market data feed failed / empty for %s in %s mode (status=%s, attempt=%s, endpoint=%s, body=%r) — skipping symbol",
+                        sym,
+                        settings.MACROS_ENV,
+                        meta.get("http_status"),
+                        meta.get("attempt"),
+                        meta.get("endpoint"),
+                        meta.get("body_prefix", ""),
+                    )
                     continue
 
                 # Resample 1m → target timeframe (completed bars only)

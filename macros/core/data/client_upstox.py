@@ -54,8 +54,25 @@ class UpstoxDataClient:
     def __init__(self, redis_client: redis.Redis | None = None) -> None:
         self.redis_client = redis_client or get_redis_client()
         self.validator = CandleValidator()
-        self._timings_cache: dict[str, list[dict[str, Any]]] = {}
+        self._timings_cache: dict[str, tuple[str, list[dict[str, Any]] | None]] = {}
         self._holidays_cache: tuple[str, list[dict[str, Any]]] | None = None
+        self.last_fetch_meta: dict[str, dict[str, Any]] = {}
+        self.calendar_time_sec_cycle: float = 0.0
+
+    @staticmethod
+    def _redact_body_prefix(body: str, limit: int = 200) -> str:
+        import re
+        redacted = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1<REDACTED>", body or "")
+        return redacted[:limit]
+
+    def get_last_fetch_meta(self, symbol: str) -> dict[str, Any]:
+        return self.last_fetch_meta.get(
+            symbol,
+            {"endpoint": "unknown", "http_status": None, "body_prefix": "", "attempt": 0},
+        )
+
+    def reset_cycle_calendar_stats(self) -> None:
+        self.calendar_time_sec_cycle = 0.0
 
     def _get_with_retry(
         self,
@@ -67,10 +84,17 @@ class UpstoxDataClient:
     ) -> httpx.Response:
         """Bounded GET with exponential backoff and Retry-After support on 429/5xx."""
         last_exc: Exception | None = None
+        endpoint = url.split("?")[0]
         for attempt in range(max_attempts):
             try:
                 with httpx.Client(timeout=timeout) as client:
                     resp = client.get(url, headers=headers)
+                self.last_fetch_meta[symbol] = {
+                    "endpoint": endpoint,
+                    "http_status": resp.status_code,
+                    "body_prefix": self._redact_body_prefix(resp.text, 200),
+                    "attempt": attempt + 1,
+                }
                 if resp.status_code in (401, 403):
                     raise MarketDataAuthError(resp.status_code, symbol)
                 if resp.status_code == 429 or 500 <= resp.status_code < 600:
@@ -91,6 +115,12 @@ class UpstoxDataClient:
                 raise
             except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc
+                self.last_fetch_meta[symbol] = {
+                    "endpoint": endpoint,
+                    "http_status": "NET_ERR",
+                    "body_prefix": self._redact_body_prefix(str(exc), 200),
+                    "attempt": attempt + 1,
+                }
                 if attempt < max_attempts - 1:
                     delay = 0.5 * (2**attempt)
                     logger.warning(
@@ -259,43 +289,69 @@ class UpstoxDataClient:
 
     def fetch_market_holidays(self) -> list[dict[str, Any]]:
         """Fetch Upstox market holidays (GET /v2/market/holidays), cached per IST day."""
+        t0 = time.perf_counter()
         ist = zoneinfo.ZoneInfo("Asia/Kolkata")
         today_str = datetime.now(timezone.utc).astimezone(ist).date().isoformat()
         if self._holidays_cache and self._holidays_cache[0] == today_str:
+            self.calendar_time_sec_cycle += time.perf_counter() - t0
             return self._holidays_cache[1]
         token = self.get_access_token()
         if not token or token.startswith("paper_"):
+            self.calendar_time_sec_cycle += time.perf_counter() - t0
             return []
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
-            resp = self._get_with_retry(f"{UPSTOX_V2_BASE}/market/holidays", headers, "MARKET_HOLIDAYS", timeout=10.0)
+            resp = self._get_with_retry(
+                f"{UPSTOX_V2_BASE}/market/holidays",
+                headers,
+                "MARKET_HOLIDAYS",
+                max_attempts=1,
+                timeout=1.5,
+            )
             if resp.status_code == 200:
                 data = resp.json().get("data", []) or []
                 self._holidays_cache = (today_str, data)
+                self.calendar_time_sec_cycle += time.perf_counter() - t0
                 return data
         except Exception as exc:
-            logger.debug("Upstox market/holidays error: %s", exc)
+            logger.debug("Upstox market/holidays error (fast fallback): %s", exc)
+        self._holidays_cache = (today_str, [])
+        self.calendar_time_sec_cycle += time.perf_counter() - t0
         return []
 
     def fetch_market_timings(self, session_date: date) -> list[dict[str, Any]] | None:
-        """Fetch Upstox market timings for a date (GET /v2/market/timings/{date}), cached."""
+        """Fetch Upstox market timings for a date (GET /v2/market/timings/{date}), cached per IST day."""
+        t0 = time.perf_counter()
+        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+        today_str = datetime.now(timezone.utc).astimezone(ist).date().isoformat()
         d_str = session_date.isoformat()
-        if d_str in self._timings_cache:
-            return self._timings_cache[d_str]
+        cached = self._timings_cache.get(d_str)
+        if cached is not None and cached[0] == today_str:
+            self.calendar_time_sec_cycle += time.perf_counter() - t0
+            return cached[1]
         token = self.get_access_token()
         if not token or token.startswith("paper_"):
+            self.calendar_time_sec_cycle += time.perf_counter() - t0
             return None
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
             resp = self._get_with_retry(
-                f"{UPSTOX_V2_BASE}/market/timings/{d_str}", headers, f"TIMINGS_{d_str}", timeout=10.0
+                f"{UPSTOX_V2_BASE}/market/timings/{d_str}",
+                headers,
+                f"TIMINGS_{d_str}",
+                max_attempts=1,
+                timeout=1.5,
             )
             if resp.status_code == 200:
                 data = resp.json().get("data", []) or []
-                self._timings_cache[d_str] = data
+                self._timings_cache[d_str] = (today_str, data)
+                self.calendar_time_sec_cycle += time.perf_counter() - t0
                 return data
         except Exception as exc:
-            logger.debug("Upstox market/timings/%s error: %s", d_str, exc)
+            logger.debug("Upstox market/timings/%s error (fast fallback): %s", d_str, exc)
+        # Cache failure for today's IST day so subsequent symbols fall back in 0ms without stalling run_cycle
+        self._timings_cache[d_str] = (today_str, None)
+        self.calendar_time_sec_cycle += time.perf_counter() - t0
         return None
 
     def fetch_market_status(self, exchange: str = "NSE") -> dict[str, Any] | None:

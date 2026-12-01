@@ -30,7 +30,7 @@ def _candle(dt_ist: datetime) -> CandleData:
 def test_is_regular_nse_session_special_holiday_and_regular():
     client = UpstoxDataClient(redis_client=MagicMock(get=MagicMock(return_value="live_tok")))
 
-    def fake_get(url, headers, symbol, timeout=10.0):
+    def fake_get(url, headers, symbol, max_attempts=1, timeout=10.0):
         resp = MagicMock(status_code=200)
         if "2026-11-08" in url:
             # Sunday Muhurat special session: 70 min (1794127800000..1794132000000)
@@ -90,3 +90,43 @@ def test_lookback_skips_holiday_via_api():
         n_sessions=1, ref_dt=ref, session_checker=lambda d: verdicts.get(d)
     )
     assert dt.astimezone(IST).date() == date(2026, 11, 9)
+
+
+def test_calendar_cached_per_ist_day_and_fast_fallback_under_2s():
+    """S0.8: Holidays/timings cached per IST day; API failure falls back in <2s without stalling 54-symbol cycle."""
+    import time
+    import httpx
+
+    client = UpstoxDataClient(redis_client=MagicMock(get=MagicMock(return_value="live_tok")))
+    client.reset_cycle_calendar_stats()
+
+    # 1. Successful calls cached per IST day (only 1 HTTP call each across 54 symbols)
+    r_ok_hol = MagicMock(status_code=200)
+    r_ok_hol.json.return_value = {"status": "success", "data": [{"date": "2026-11-10"}]}
+    r_ok_tim = MagicMock(status_code=200)
+    r_ok_tim.json.return_value = {
+        "status": "success",
+        "data": [{"exchange": "NSE", "start_time": 1796096700000, "end_time": 1796119200000}],
+    }
+
+    with patch.object(client, "_get_with_retry", side_effect=[r_ok_hol, r_ok_tim]) as mock_get:
+        for _ in range(54):
+            assert len(client.fetch_market_holidays()) == 1
+            assert client.is_regular_nse_session(date(2026, 12, 1)) is True
+        assert mock_get.call_count == 2  # 1 holidays + 1 timings, NOT 108!
+    assert client.calendar_time_sec_cycle < 0.5
+
+    # 2. Timeout / failure falls back to None (bar-count heuristic) in < 2s across 54 symbols
+    client2 = UpstoxDataClient(redis_client=MagicMock(get=MagicMock(return_value="live_tok")))
+    client2.reset_cycle_calendar_stats()
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.get.side_effect = httpx.TimeoutException("simulated 1.5s timeout")
+
+    t0 = time.perf_counter()
+    with patch("core.data.client_upstox.httpx.Client", return_value=mock_http):
+        for _ in range(54):
+            assert client2.is_regular_nse_session(date(2026, 11, 29)) is None
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    assert mock_http.get.call_count == 1  # Negative result cached for IST day, no 54x stall!
