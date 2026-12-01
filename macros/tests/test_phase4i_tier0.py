@@ -88,11 +88,40 @@ def test_redis_outage_risk_guard_fails_closed():
         "product": "MIS",
         "segment": "EQUITY",
     }
+    from config import settings
+    safe_equity = max(25000.0, float(settings.EQUITY_FLOOR_INR) + 5000.0)
     with pytest.raises(redis.exceptions.ConnectionError):
         guard.process_proposal(
             proposal=prop,
-            current_equity=10000.0,
+            current_equity=safe_equity,
             current_daily_pnl=0.0,
             current_open_positions=0,
-            available_cash=10000.0,
+            available_cash=safe_equity,
         )
+
+
+def test_redis_outage_core_aborts_cycle_fail_closed():
+    """When Redis is down, TradingEngine.run_cycle must abort fast and fail closed (0 proposals)."""
+    from core.engine import TradingEngine
+
+    engine = TradingEngine.__new__(TradingEngine)
+    mock_redis = MagicMock()
+    mock_redis.ping.side_effect = redis.exceptions.ConnectionError("Error -2 connecting to redis:6379")
+    engine.r = mock_redis
+    engine.redis_failure_count = 0
+    engine.alerter = MagicMock()
+    engine.cycle_count = 0
+
+    sim_now = datetime(2026, 12, 1, 11, 0, tzinfo=IST)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return sim_now if tz else sim_now.replace(tzinfo=None)
+
+    with patch("core.engine.datetime", FakeDatetime):
+        result = engine.run_cycle()
+    assert result["status"] == "FAILED"
+    assert "Redis pre-flight failed" in result["reason"]
+    assert result["proposals_generated"] == 0
+    assert engine.redis_failure_count == 1
