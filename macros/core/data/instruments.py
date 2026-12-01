@@ -112,9 +112,32 @@ HARDCODED_ISIN_FALLBACK: dict[str, str] = {
 
 _MAPPING_CACHE: dict[str, str] | None = None
 _MAPPING_CACHE_DATE: date | None = None
+_TICK_CACHE: dict[str, float] | None = None
+_TICK_CACHE_DATE: date | None = None
 
 
-def load_instrument_master(force_refresh: bool = False, target_date: date | None = None) -> dict[str, str]:
+def _normalize_tick_rupees(raw_tick: Any, default: float = 0.05) -> float:
+    """Convert Upstox NSE.json.gz tick_size (paise, e.g. 1.0, 5.0, 50.0, 100.0) to rupees."""
+    try:
+        val = float(raw_tick)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    return round(val / 100.0, 4) if val >= 1.0 else round(val, 4)
+
+
+def round_to_tick(price: float, tick_size: float = 0.05) -> float:
+    """Round a LIMIT price to the nearest valid NSE tick_size in rupees."""
+    tick = tick_size if tick_size and tick_size > 0 else 0.05
+    return round(round(price / tick) * tick, 4)
+
+
+def load_instrument_master(
+    force_refresh: bool = False,
+    target_date: date | None = None,
+    redis_client: Any = None,
+) -> dict[str, str]:
     """
     Load the symbol -> instrument_key mapping.
     Caches per IST day:
@@ -124,19 +147,22 @@ def load_instrument_master(force_refresh: bool = False, target_date: date | None
       4. Remote assets.upstox.com download
       5. Hardcoded fallbacks
     """
-    global _MAPPING_CACHE, _MAPPING_CACHE_DATE
+    global _MAPPING_CACHE, _MAPPING_CACHE_DATE, _TICK_CACHE, _TICK_CACHE_DATE
     today_ist = target_date or datetime.now(timezone.utc).astimezone(IST).date()
     cache_key = get_daily_cache_key(today_ist)
+    tick_cache_key = f"macros:cache:instruments:NSE_EQ_TICKS:{today_ist.isoformat()}"
     daily_cache_file = CACHE_DIR / f"upstox_nse_eq_{today_ist.isoformat()}.json"
+    daily_tick_file = CACHE_DIR / f"upstox_nse_eq_ticks_{today_ist.isoformat()}.json"
 
     if _MAPPING_CACHE is not None and not force_refresh and _MAPPING_CACHE_DATE == today_ist:
         return _MAPPING_CACHE
 
     mapping: dict[str, str] = {}
+    ticks: dict[str, float] = {}
 
     # 1. Try Redis cache
     try:
-        r = get_redis_client()
+        r = redis_client or get_redis_client()
         if r is not None:
             cached_val = r.get(cache_key)
             if cached_val:
@@ -190,7 +216,10 @@ def load_instrument_master(force_refresh: bool = False, target_date: date | None
                     and item.get("trading_symbol")
                     and item.get("instrument_key")
                 ):
-                    mapping[str(item["trading_symbol"]).upper()] = str(item["instrument_key"])
+                    sym_u = str(item["trading_symbol"]).upper()
+                    mapping[sym_u] = str(item["instrument_key"])
+                    if item.get("tick_size") is not None:
+                        ticks[sym_u] = _normalize_tick_rupees(item["tick_size"])
             if mapping:
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 try:
@@ -198,18 +227,26 @@ def load_instrument_master(force_refresh: bool = False, target_date: date | None
                         json.dump(mapping, f)
                     with open(CACHE_FILE, "w", encoding="utf-8") as f:
                         json.dump(mapping, f)
+                    if ticks:
+                        with open(daily_tick_file, "w", encoding="utf-8") as f:
+                            json.dump(ticks, f)
                 except Exception as w_exc:
                     logger.debug("Failed writing instrument cache file: %s", w_exc)
 
                 try:
-                    r = get_redis_client()
+                    r = redis_client or get_redis_client()
                     if r is not None:
                         r.set(cache_key, json.dumps(mapping), ex=86400)
+                        if ticks:
+                            r.set(tick_cache_key, json.dumps(ticks), ex=86400)
                 except Exception as r_exc:
                     logger.debug("Failed saving instrument cache to Redis: %s", r_exc)
 
                 _MAPPING_CACHE = mapping
                 _MAPPING_CACHE_DATE = today_ist
+                if ticks:
+                    _TICK_CACHE = ticks
+                    _TICK_CACHE_DATE = today_ist
                 return _MAPPING_CACHE
     except Exception as exc:
         logger.debug("Remote instrument master download failed (offline or sandboxed): %s", exc)
@@ -221,7 +258,49 @@ def load_instrument_master(force_refresh: bool = False, target_date: date | None
     return _MAPPING_CACHE
 
 
-def resolve_instrument_key(symbol: str) -> str:
+def get_tick_size(symbol: str, default: float = 0.05, redis_client: Any = None) -> float:
+    """Return the NSE EQ tick_size (in rupees) for symbol from the per-day cache."""
+    global _TICK_CACHE, _TICK_CACHE_DATE
+    sym = symbol.strip().upper()
+    today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+    if _TICK_CACHE is not None and _TICK_CACHE_DATE == today_ist and sym in _TICK_CACHE:
+        return float(_TICK_CACHE[sym])
+
+    # 1. Try Redis tick cache
+    try:
+        r = redis_client or get_redis_client()
+        if r is not None:
+            t_val = r.get(f"macros:cache:instruments:NSE_EQ_TICKS:{today_ist.isoformat()}")
+            if t_val:
+                if isinstance(t_val, bytes):
+                    t_val = t_val.decode("utf-8")
+                _TICK_CACHE = json.loads(t_val)
+                _TICK_CACHE_DATE = today_ist
+                if sym in _TICK_CACHE:
+                    return float(_TICK_CACHE[sym])
+    except Exception:
+        pass
+
+    # 2. Try daily tick file or trigger load_instrument_master
+    daily_tick_file = CACHE_DIR / f"upstox_nse_eq_ticks_{today_ist.isoformat()}.json"
+    if not daily_tick_file.exists():
+        load_instrument_master(target_date=today_ist, redis_client=redis_client)
+    if _TICK_CACHE and sym in _TICK_CACHE:
+        return float(_TICK_CACHE[sym])
+    if daily_tick_file.exists():
+        try:
+            with open(daily_tick_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            _TICK_CACHE = data
+            _TICK_CACHE_DATE = today_ist
+            if sym in data:
+                return float(data[sym])
+        except Exception:
+            pass
+    return default
+
+
+def resolve_instrument_key(symbol: str, redis_client: Any = None) -> str:
     """
     Resolve a trading symbol (e.g. 'HAL', 'SAIL') to an Upstox instrument key.
     Raises KeyError if symbol cannot be resolved.
@@ -230,7 +309,7 @@ def resolve_instrument_key(symbol: str) -> str:
     if sym.startswith("NSE_EQ|"):
         return sym
 
-    master = load_instrument_master()
+    master = load_instrument_master(redis_client=redis_client)
     if sym in master:
         return master[sym]
 

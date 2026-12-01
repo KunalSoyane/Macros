@@ -29,7 +29,7 @@ from sqlalchemy import select
 from config import settings
 from core.alerts.discord import COLOR_GREEN, COLOR_RED, DiscordAlerter
 from core.data.db import get_db_session
-from core.data.instruments import resolve_instrument_key
+from core.data.instruments import get_tick_size, resolve_instrument_key, round_to_tick
 from core.data.models import AuditLog, Fill, Order, Position, Trade
 from exec.fees import calculate_single_leg_fee
 from exec.verifier import verify_order_signature
@@ -144,8 +144,9 @@ class UpstoxLiveBroker:
         if order_type not in ("LIMIT", "MARKET"):
             order_type = "LIMIT"
 
-        # Snap limit price to 0.05 tick
-        limit_price = round(round(price / 0.05) * 0.05, 2) if order_type == "LIMIT" else 0.0
+        # Snap limit price to symbol's NSE tick_size (default 0.05)
+        tick = get_tick_size(symbol, redis_client=self.r)
+        limit_price = round_to_tick(price, tick) if order_type == "LIMIT" else 0.0
 
         headers = {
             "Authorization": f"Bearer {token}",
