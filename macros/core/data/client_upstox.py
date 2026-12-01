@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -51,6 +52,51 @@ class UpstoxDataClient:
     def __init__(self, redis_client: redis.Redis | None = None) -> None:
         self.redis_client = redis_client or get_redis_client()
         self.validator = CandleValidator()
+
+    def _get_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        symbol: str,
+        max_attempts: int = 3,
+        timeout: float = 10.0,
+    ) -> httpx.Response:
+        """Bounded GET with exponential backoff and Retry-After support on 429/5xx."""
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                with httpx.Client(timeout=timeout) as client:
+                    resp = client.get(url, headers=headers)
+                if resp.status_code in (401, 403):
+                    raise MarketDataAuthError(resp.status_code, symbol)
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                    if attempt < max_attempts - 1:
+                        retry_after = resp.headers.get("Retry-After")
+                        try:
+                            delay = min(5.0, max(0.1, float(retry_after))) if retry_after else (0.5 * (2**attempt))
+                        except ValueError:
+                            delay = 0.5 * (2**attempt)
+                        logger.warning(
+                            "Upstox HTTP %d for %s (attempt %d/%d) — retrying in %.2fs",
+                            resp.status_code, symbol, attempt + 1, max_attempts, delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                return resp
+            except (MarketDataAuthError, MarketDataUnreachableError):
+                raise
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                last_exc = exc
+                if attempt < max_attempts - 1:
+                    delay = 0.5 * (2**attempt)
+                    logger.warning(
+                        "Upstox network error for %s (attempt %d/%d): %s — retrying in %.2fs",
+                        symbol, attempt + 1, max_attempts, exc, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise MarketDataUnreachableError(symbol, str(exc)) from exc
+        raise MarketDataUnreachableError(symbol, str(last_exc or "exhausted retries"))
 
     def get_access_token(self) -> str | None:
         """Fetch active daily access token from Redis, with fallback to environment variable."""
@@ -114,35 +160,32 @@ class UpstoxDataClient:
         url = f"{UPSTOX_V2_BASE}/historical-candle/{instrument_key}/{api_interval}/{to_str}/{from_str}"
 
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(url, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json().get("data", {}).get("candles", [])
-                    candles: list[CandleData] = []
-                    for row in data:
-                        ts = datetime.fromisoformat(row[0])
-                        if ts.tzinfo is None:
-                            ts = ts.replace(tzinfo=timezone.utc)
-                        candles.append(
-                            CandleData(
-                                symbol=symbol,
-                                ts=ts,
-                                open=float(row[1]),
-                                high=float(row[2]),
-                                low=float(row[3]),
-                                close=float(row[4]),
-                                volume=float(row[5]),
-                                interval="1m" if api_interval == "1minute" else api_interval,
-                                source="upstox_hist",
-                            )
+            resp = self._get_with_retry(url, headers, symbol, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json().get("data", {}).get("candles", [])
+                candles: list[CandleData] = []
+                for row in data:
+                    ts = datetime.fromisoformat(row[0])
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    candles.append(
+                        CandleData(
+                            symbol=symbol,
+                            ts=ts,
+                            open=float(row[1]),
+                            high=float(row[2]),
+                            low=float(row[3]),
+                            close=float(row[4]),
+                            volume=float(row[5]),
+                            interval="1m" if api_interval == "1minute" else api_interval,
+                            source="upstox_hist",
                         )
-                    candles.sort(key=lambda c: c.ts)
-                    return self.validator.validate_series(candles)
-                _raise_for_upstox_status(resp.status_code, symbol, resp.text)
+                    )
+                candles.sort(key=lambda c: c.ts)
+                return self.validator.validate_series(candles)
+            _raise_for_upstox_status(resp.status_code, symbol, resp.text)
         except (MarketDataAuthError, MarketDataUnreachableError):
             raise
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise MarketDataUnreachableError(symbol, str(exc)) from exc
         except Exception as exc:
             logger.warning("Upstox historical candles query error for %s: %s", symbol, exc)
 
@@ -175,35 +218,32 @@ class UpstoxDataClient:
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(url, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json().get("data", {}).get("candles", [])
-                    candles: list[CandleData] = []
-                    for row in data:
-                        ts = datetime.fromisoformat(row[0])
-                        if ts.tzinfo is None:
-                            ts = ts.replace(tzinfo=timezone.utc)
-                        candles.append(
-                            CandleData(
-                                symbol=symbol,
-                                ts=ts,
-                                open=float(row[1]),
-                                high=float(row[2]),
-                                low=float(row[3]),
-                                close=float(row[4]),
-                                volume=float(row[5]),
-                                interval="1m",
-                                source="upstox_live",
-                            )
+            resp = self._get_with_retry(url, headers, symbol, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json().get("data", {}).get("candles", [])
+                candles: list[CandleData] = []
+                for row in data:
+                    ts = datetime.fromisoformat(row[0])
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    candles.append(
+                        CandleData(
+                            symbol=symbol,
+                            ts=ts,
+                            open=float(row[1]),
+                            high=float(row[2]),
+                            low=float(row[3]),
+                            close=float(row[4]),
+                            volume=float(row[5]),
+                            interval="1m",
+                            source="upstox_live",
                         )
-                    candles.sort(key=lambda c: c.ts)
-                    return self.validator.validate_series(candles)
-                _raise_for_upstox_status(resp.status_code, symbol, resp.text)
+                    )
+                candles.sort(key=lambda c: c.ts)
+                return self.validator.validate_series(candles)
+            _raise_for_upstox_status(resp.status_code, symbol, resp.text)
         except (MarketDataAuthError, MarketDataUnreachableError):
             raise
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise MarketDataUnreachableError(symbol, str(exc)) from exc
         except Exception as exc:
             logger.warning("Upstox intraday request error for %s: %s", symbol, exc)
 
