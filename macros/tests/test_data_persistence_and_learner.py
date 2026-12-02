@@ -275,9 +275,9 @@ async def test_session_finalized_gates_learner(db_session):
 
 
 # ─── 8. Missing Data Day Records error_missing_data and Alerts ────────────────
-@pytest.mark.asyncio
-async def test_missing_data_records_error_and_alerts():
+def test_missing_data_records_error_and_alerts():
     """Trading weekday with 0 candles/trades records error_missing_data (never skipped_no_session)."""
+    import asyncio
     orch = LearnerOrchestrator()
     orch.alerter = MagicMock()
 
@@ -292,7 +292,7 @@ async def test_missing_data_records_error_and_alerts():
         mock_sess.execute.return_value.scalar_one_or_none.return_value = None
         mock_db.return_value.__enter__.return_value = mock_sess
 
-        res = await orch.run_once(trade_date=trade_date)
+        res = asyncio.run(orch.run_once(trade_date=trade_date))
         assert res["status"] == "error_missing_data"
         assert res["status"] != "skipped_no_session"
 

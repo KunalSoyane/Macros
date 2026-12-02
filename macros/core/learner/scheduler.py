@@ -81,7 +81,7 @@ class PostMarketScheduler:
         """
         start_wait = datetime.now(IST)
 
-        while (datetime.now(IST) - start_wait).total_seconds() < max_wait_sec:
+        while self._running and (datetime.now(IST) - start_wait).total_seconds() < max_wait_sec:
             try:
                 with get_db_session() as sess:
                     marker = sess.execute(
