@@ -151,12 +151,12 @@ class TestSizingProposal:
         assert res_b.notional == 2500.0
         assert res_b.risk_inr == 27.5
 
-        # Check fees for round trip 2,500 buy & 2,500 sell
+        # Check fees for round trip 2,500 buy & 2,500 sell (B1 Upstox MIS 0.06% + 0.00307% exch)
         fee_result = calculate_round_trip_fees(res_a.notional, res_a.notional, "equity_intraday")
         total_fee = fee_result.total_fee
-        assert pytest.approx(6.81, abs=0.02) == total_fee
+        assert pytest.approx(4.43, abs=0.02) == total_fee
         cost_in_r = total_fee / res_a.risk_inr
-        assert pytest.approx(0.25, abs=0.01) == cost_in_r
+        assert pytest.approx(0.161, abs=0.01) == cost_in_r
 
     def test_product_notional_caps(self) -> None:
         equity = 1000.0
