@@ -1,0 +1,15 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "trade_id": "TRD0001",
+      "order_id": "261202000000001",
+      "trading_symbol": "RELIANCE",
+      "transaction_type": "SELL",
+      "quantity": 5,
+      "average_price": 1350.0,
+      "exchange_timestamp": "2026-12-02 10:15:32",
+      "order_timestamp": "2026-12-02 10:15:31"
+    }
+  ]
+}

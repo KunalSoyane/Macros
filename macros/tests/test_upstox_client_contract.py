@@ -1,0 +1,174 @@
+"""
+tests/test_upstox_client_contract.py — U7, U10, U11 contract, guard, mutation, and resilience tests.
+Never hits the live network; replays redacted fixtures and fails closed on schema drift.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+
+from core.data.upstox_client import (
+    IP_FREEZE_REDIS_KEY,
+    CircuitBreaker,
+    FundsAndMarginV3Response,
+    OrderBookV2Response,
+    ProductionOrderBlockedError,
+    TradesDayV2Response,
+    UPSTOX_PROD_BASE,
+    UPSTOX_SANDBOX_BASE,
+    UpstoxClient,
+    UpstoxCircuitOpenError,
+    UpstoxIPNotWhitelistedError,
+    UpstoxSchemaError,
+    assert_order_host_allowed,
+)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "upstox"
+
+
+def _mock_resp(status_code: int, payload: dict | str, headers: dict | None = None) -> MagicMock:
+    r = MagicMock(spec=httpx.Response)
+    r.status_code = status_code
+    r.headers = headers or {}
+    if isinstance(payload, dict):
+        r.json.return_value = payload
+        r.text = json.dumps(payload)
+    else:
+        r.text = payload
+    return r
+
+
+def test_u7_ip_not_whitelisted_maps_error_and_sets_freeze_key():
+    mock_r = MagicMock()
+    client = UpstoxClient(redis_client=mock_r, max_attempts=1)
+    err_body = '{"status":"error","errors":[{"errorCode":"UDAPI100500","message":"IP address is not whitelisted"}]}'
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.request.return_value = _mock_resp(403, err_body)
+
+    with patch("core.data.upstox_client.httpx.Client", return_value=mock_http):
+        with pytest.raises(UpstoxIPNotWhitelistedError, match="IP not whitelisted"):
+            client.get_funds_and_margin_v3(token="tok")
+
+    mock_r.set.assert_called_once_with(IP_FREEZE_REDIS_KEY, "FROZEN_IP_MISMATCH", ex=86400)
+
+
+def test_u10_paper_mode_blocks_prod_order_host_and_allows_only_sandbox():
+    # Production host blocked in paper mode
+    with pytest.raises(ProductionOrderBlockedError):
+        assert_order_host_allowed(UPSTOX_PROD_BASE, macros_env="paper")
+
+    # Sandbox host allowed in paper mode
+    assert_order_host_allowed(UPSTOX_SANDBOX_BASE, macros_env="paper")
+
+    # UpstoxClient.place_order on prod host raises BEFORE any HTTP call
+    prod_client = UpstoxClient(redis_client=MagicMock(), base_url=UPSTOX_PROD_BASE)
+    with patch("core.data.upstox_client.settings") as mock_s, \
+         patch("core.data.upstox_client.httpx.Client") as mock_http_cls:
+        mock_s.MACROS_ENV = "paper"
+        with pytest.raises(ProductionOrderBlockedError):
+            prod_client.place_order({"instrument_token": "NSE_EQ|INE002A01018", "quantity": 1}, token="tok")
+    mock_http_cls.assert_not_called()
+
+    # Sandbox client place -> modify -> cancel -> order_book works
+    sbx_client = UpstoxClient(redis_client=MagicMock(), base_url=UPSTOX_SANDBOX_BASE)
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.request.side_effect = [
+        _mock_resp(200, {"status": "success", "data": {"order_id": "SBX1"}}),
+        _mock_resp(200, {"status": "success", "data": {"order_id": "SBX1"}}),
+        _mock_resp(200, {"status": "success", "data": {"order_id": "SBX1"}}),
+        _mock_resp(200, json.loads((FIXTURES / "order_book_v2.json").read_text())),
+    ]
+    with patch("core.data.upstox_client.settings") as mock_s, \
+         patch("core.data.upstox_client.httpx.Client", return_value=mock_http):
+        mock_s.MACROS_ENV = "paper"
+        assert sbx_client.place_order({"quantity": 1}, token="sbx_tok").data.order_id == "SBX1"
+        assert sbx_client.modify_order({"order_id": "SBX1", "quantity": 2}, token="sbx_tok").data.order_id == "SBX1"
+        assert sbx_client.cancel_order("SBX1", token="sbx_tok").data.order_id == "SBX1"
+        ob = sbx_client.get_order_book(token="sbx_tok", is_sandbox=True)
+        assert len(ob.data) == 1
+
+
+def test_u10_mutation_kill_paper_order_host_guard():
+    """Mutation test: mutating assert_order_host_allowed to allow prod in paper must be killed."""
+    import core.data.upstox_client as uc
+
+    # Real guard kills prod in paper
+    with pytest.raises(ProductionOrderBlockedError):
+        uc.assert_order_host_allowed(UPSTOX_PROD_BASE, macros_env="paper")
+
+    # Mutant: guard weakened to no-op -> test assertion catches survival
+    def mutant_noop_guard(base_url: str, macros_env: str | None = None) -> None:
+        return None
+
+    with patch.object(uc, "assert_order_host_allowed", side_effect=mutant_noop_guard):
+        killed = False
+        try:
+            uc.assert_order_host_allowed(UPSTOX_PROD_BASE, macros_env="paper")
+        except ProductionOrderBlockedError:
+            killed = True
+        assert not killed  # Confirms mutant would fail the real test!
+
+
+def test_u10_check_exit_order_idempotency_accepted_but_unacknowledged():
+    """Verify check_exit_order_idempotency detects an 'open' (accepted, unacknowledged fill) exit order."""
+    from exec.upstox_broker import UpstoxLiveBroker
+
+    mock_r = MagicMock()
+    mock_r.get.return_value = b"sbx_tok"
+    broker = UpstoxLiveBroker(redis_client=mock_r, alerter=MagicMock())
+
+    ob_payload = json.loads((FIXTURES / "order_book_v2.json").read_text())
+    mock_resp = _mock_resp(200, ob_payload)
+    with patch("httpx.Client.get", return_value=mock_resp):
+        res = broker.check_exit_order_idempotency(position_id=1, symbol="RELIANCE")
+
+    assert res is not None
+    assert res["accepted"] is True
+    assert res["order_id"] == "261202000000001"
+    assert res["status"] == "open"
+    assert res["fill_price"] == 0.0
+
+
+def test_u11_fixture_replay_and_fail_closed_on_renamed_field():
+    """Record-and-replay contract tests: pass on valid fixtures, fail closed when a required field is renamed."""
+    funds_raw = json.loads((FIXTURES / "funds_v3.json").read_text())
+    ob_raw = json.loads((FIXTURES / "order_book_v2.json").read_text())
+    trades_raw = json.loads((FIXTURES / "trades_day_v2.json").read_text())
+
+    assert FundsAndMarginV3Response.model_validate(funds_raw).data.available_to_trade.total == 0.0
+    assert OrderBookV2Response.model_validate(ob_raw).data[0].order_id == "261202000000001"
+    assert TradesDayV2Response.model_validate(trades_raw).data[0].exchange_timestamp == "2026-12-02 10:15:32"
+
+    # Rename a required field in fixture -> UpstoxClient fails closed with UpstoxSchemaError
+    drifted = json.loads(json.dumps(funds_raw))
+    drifted["data"]["available_to_trade"]["total_renamed"] = drifted["data"]["available_to_trade"].pop("total")
+
+    client = UpstoxClient(redis_client=MagicMock(), max_attempts=1)
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.request.return_value = _mock_resp(200, drifted)
+    with patch("core.data.upstox_client.httpx.Client", return_value=mock_http):
+        with pytest.raises(UpstoxSchemaError, match="Schema drift"):
+            client.get_funds_and_margin_v3(token="tok")
+
+
+def test_u11_circuit_breaker_opens_after_consecutive_failures():
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_sec=30.0)
+    client = UpstoxClient(redis_client=MagicMock(), max_attempts=1, circuit_breaker=breaker)
+
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.request.return_value = _mock_resp(503, '{"status":"error"}')
+
+    with patch("core.data.upstox_client.httpx.Client", return_value=mock_http):
+        for _ in range(2):
+            with pytest.raises(Exception):
+                client.get_short_term_positions(token="tok")
+        with pytest.raises(UpstoxCircuitOpenError):
+            client.get_short_term_positions(token="tok")

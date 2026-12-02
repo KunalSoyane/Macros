@@ -1,0 +1,15 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "order_id": "261202000000001",
+      "trading_symbol": "RELIANCE",
+      "status": "open",
+      "transaction_type": "SELL",
+      "quantity": 5,
+      "price": 1350.0,
+      "average_price": 0.0,
+      "tag": "exit_pos_1"
+    }
+  ]
+}

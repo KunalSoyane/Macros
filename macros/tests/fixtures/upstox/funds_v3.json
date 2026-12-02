@@ -1,0 +1,21 @@
+{
+  "status": "success",
+  "data": {
+    "available_to_trade": {
+      "total": 0.0,
+      "cash_available_to_trade": {
+        "total": 0.0,
+        "cash": {
+          "opening_balance": 0.0,
+          "added_today": 0.0,
+          "withdrawn_today": 0.0,
+          "amount_from_stock_sale": 0.0,
+          "unpaid_charges": 0
+        },
+        "margin_used": {"total": 0.0}
+      },
+      "pledge_available_to_trade": {}
+    },
+    "unavailable_to_trade": {}
+  }
+}
