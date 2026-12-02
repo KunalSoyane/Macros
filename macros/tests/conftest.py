@@ -13,6 +13,13 @@ os.environ["ACTIVE_QUOTE_MAX_AGE_SEC"] = "60"
 os.environ["SANITY_MAX_DEVIATION_PCT"] = "3.0"
 os.environ["ENTRY_CUTOFF_IST"] = "15:00"
 os.environ["INTRADAY_SQUAREOFF_IST"] = "15:20"
+os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://macros:test@localhost:5432/macros_test")
+os.environ.setdefault("POSTGRES_PASSWORD", "test_pg_password")
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/1")
+os.environ.setdefault("REDIS_PASSWORD", "test_redis_password")
+os.environ.setdefault("START_CAPITAL_INR", "10000.0")
+os.environ.setdefault("DAILY_LOSS_LIMIT_INR", "1000.0")
+os.environ.setdefault("EQUITY_FLOOR_INR", "8000.0")
 
 import pytest
 
@@ -26,6 +33,17 @@ def set_paper_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SANITY_MAX_DEVIATION_PCT", "3.0")
     monkeypatch.setenv("ENTRY_CUTOFF_IST", "15:00")
     monkeypatch.setenv("INTRADAY_SQUAREOFF_IST", "15:20")
+    for k, v in (
+        ("DATABASE_URL", "postgresql+psycopg://macros:test@localhost:5432/macros_test"),
+        ("POSTGRES_PASSWORD", "test_pg_password"),
+        ("REDIS_URL", "redis://localhost:6379/1"),
+        ("REDIS_PASSWORD", "test_redis_password"),
+        ("START_CAPITAL_INR", "10000.0"),
+        ("DAILY_LOSS_LIMIT_INR", "1000.0"),
+        ("EQUITY_FLOOR_INR", "8000.0"),
+    ):
+        if not os.environ.get(k):
+            monkeypatch.setenv(k, v)
     from config import settings
     if not settings.RISK_SIGNING_KEY.get_secret_value():
         monkeypatch.setattr(settings.RISK_SIGNING_KEY, "get_secret_value", lambda: "a" * 64)
