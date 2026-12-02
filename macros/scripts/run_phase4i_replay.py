@@ -40,11 +40,21 @@ from core.strategies.mean_reversion import MeanReversionStrategy
 from core.strategies.vwap_pullback import VWAPPullbackStrategy
 from core.strategies.donchian_breakout import DonchianBreakoutStrategy
 from core.strategies.squeeze_breakout import SqueezeBreakoutStrategy
+from core.engine import DEFAULT_ACTIVE_INSTRUMENTS
 from exec.fees import calculate_round_trip_fees
+from exec.paper_broker import PaperBroker
+from exec.verifier import verify_order_signature
 from risk_guard.guard import RiskGuard
 from risk_guard.caps import CapBreachError
+from risk_guard.compliance import ComplianceValidator
 from risk_guard.killswitch import KillSwitchMonitor
 from login.upstox_login import get_redis_client
+
+SECTOR_BY_SYMBOL: dict[str, str] = {
+    d["symbol"]: str(d.get("sector", "OTHER"))
+    for d in DEFAULT_ACTIVE_INSTRUMENTS
+    if isinstance(d, dict) and "symbol" in d
+}
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SLIPPAGE_PCT = 0.0005
@@ -169,17 +179,45 @@ class _FakeKillswitch:
         return self._frozen, self._reason
 
 
+class _InMemoryRedis:
+    """Minimal Redis-compatible stub for in-memory replay RiskGuard state (never touches prod)."""
+
+    def __init__(self) -> None:
+        self._store: dict[str, str] = {}
+
+    def get(self, key: str) -> str | None:
+        return self._store.get(key)
+
+    def set(self, key: str, value: Any, ex: int | None = None) -> bool:
+        self._store[key] = str(value)
+        return True
+
+    def delete(self, *keys: str) -> int:
+        n = 0
+        for k in keys:
+            if k in self._store:
+                del self._store[k]
+                n += 1
+        return n
+
+
 class ReplayRiskGuard:
     """
-    Thin wrapper around RiskGuard logic that keeps state in-memory for replay.
-    Does NOT write to Redis or Postgres (to avoid polluting test DB).
-    Enforces: MAX_OPEN_POSITIONS, MAX_TRADES_PER_DAY, daily loss limit freeze,
-              equity floor, entry cutoff 15:00, sector budget.
+    Routes every replay entry through the real RiskGuard.process_proposal()
+    and PaperBroker signature/compliance/slippage checks.
+    Enforces: MAX_OPEN_POSITIONS=3, MAX_TRADES_PER_DAY=6, sector budget 3%,
+              daily loss limit freeze, equity floor, entry cutoff 15:00, per-symbol guard.
     """
     MAX_OPEN = 3
     MAX_DAILY = 6
 
-    def __init__(self, equity: float, daily_loss_limit: float, equity_floor: float) -> None:
+    def __init__(
+        self,
+        equity: float,
+        daily_loss_limit: float,
+        equity_floor: float,
+        redis_client: Any | None = None,
+    ) -> None:
         self.equity = equity
         self.daily_loss_limit = daily_loss_limit
         self.equity_floor = equity_floor
@@ -190,6 +228,17 @@ class ReplayRiskGuard:
         self._frozen = False
         self._freeze_reason = ""
         self.rejections: dict[str, list[str]] = defaultdict(list)  # strategy -> reasons
+        self._redis = redis_client or _InMemoryRedis()
+        self.guard = RiskGuard(redis_client=self._redis)
+        self.guard._db_available = False  # Keep replay decisions in-memory unless DB session is desired
+        self.guard.caps.max_open_positions = self.MAX_OPEN
+        self.guard.caps.max_daily_trades = self.MAX_DAILY
+        self.guard.caps.max_sector_risk_pct = 3.0
+        self.guard.killswitch.daily_loss_limit = daily_loss_limit
+        self.guard.killswitch.equity_floor = equity_floor
+        self.paper_broker = PaperBroker(slippage_pct=SLIPPAGE_PCT)
+        self._compliance = ComplianceValidator()
+        self.last_signed_order: dict[str, Any] | None = None
 
     def _reject(self, strategy: str, reason: str) -> str:
         self.rejections[strategy].append(reason)
@@ -206,56 +255,99 @@ class ReplayRiskGuard:
         tp: float,
         cur_t: datetime,
     ) -> bool:
-        """Return True if entry approved; False + log rejection reason otherwise."""
-        # Freeze check (daily loss limit / equity floor)
+        """Route proposal through real RiskGuard.process_proposal(); return True if approved."""
+        self.last_signed_order = None
         if self._frozen:
             self._reject(strategy, f"frozen:{self._freeze_reason}")
             return False
 
-        # Equity floor
-        if self.cur_equity <= self.equity_floor:
-            self._frozen = True
-            self._freeze_reason = f"equity_floor ({self.cur_equity:.0f} <= {self.equity_floor:.0f})"
-            self._reject(strategy, f"frozen:{self._freeze_reason}")
-            return False
-
-        # Daily loss limit
-        if self.daily_pnl <= -self.daily_loss_limit:
-            self._frozen = True
-            self._freeze_reason = f"daily_loss_limit ({self.daily_pnl:.0f} <= -{self.daily_loss_limit:.0f})"
-            self._reject(strategy, f"frozen:{self._freeze_reason}")
-            return False
-
-        # Entry cutoff 15:00 IST
-        cur_ist = cur_t.astimezone(IST).time()
-        from datetime import time as dt_time
-        if cur_ist >= dt_time(15, 0):
-            self._reject(strategy, "entry_cutoff_15:00")
-            return False
-
-        # Already open in this symbol
+        # Per-symbol guard: do not stack duplicate open position in same symbol
         if sym in self.open_positions:
             self._reject(strategy, "already_open_sym")
             return False
 
-        # Max open positions
-        if len(self.open_positions) >= self.MAX_OPEN:
-            self._reject(strategy, f"max_open_positions={self.MAX_OPEN}")
-            return False
-
-        # Max daily trades
-        if self.daily_trades >= self.MAX_DAILY:
-            self._reject(strategy, f"max_daily_trades={self.MAX_DAILY}")
-            return False
-
-        # Zero qty
         if qty <= 0:
             self._reject(strategy, "zero_qty")
             return False
 
+        sym_sector = SECTOR_BY_SYMBOL.get(sym, "OTHER")
+        sector_risk = sum(
+            abs(p["entry"] - p["sl"]) * p["qty"]
+            for p in self.open_positions.values()
+            if p.get("sector", "OTHER") == sym_sector
+        )
+        open_notional = sum(p["entry"] * p["qty"] for p in self.open_positions.values())
+        open_margin = open_notional / 5.0
+
+        proposal = {
+            "proposal_id": f"rep_{sym}_{self.daily_trades}_{int(cur_t.timestamp())}",
+            "symbol": sym,
+            "strategy": strategy,
+            "side": side.upper(),
+            "qty": int(qty),
+            "price": float(price),
+            "sl": float(sl),
+            "tp": float(tp),
+            "product": "MIS",
+            "segment": "EQUITY",
+            "leverage": 5.0,
+            "order_type": "MARKET",
+            "source": "upstox_live",
+            "current_daily_trades": self.daily_trades,
+            "sector_risk": sector_risk,
+            "check_sector_budget": True,
+        }
+        decision, signed_order = self.guard.process_proposal(
+            proposal=proposal,
+            current_equity=self.cur_equity,
+            current_daily_pnl=self.daily_pnl,
+            current_open_positions=len(self.open_positions),
+            available_cash=max(0.0, self.cur_equity - open_margin),
+            open_positions_notional=open_notional,
+            open_positions_used_margin=open_margin,
+            current_time=cur_t,
+        )
+        frozen_now, freeze_why = self.guard.killswitch.is_frozen()
+        if frozen_now:
+            self._frozen = True
+            self._freeze_reason = freeze_why or decision.reason
+
+        if decision.verdict == "REJECTED" or signed_order is None:
+            self._reject(strategy, decision.reason)
+            return False
+
+        signed_order["sector"] = sym_sector
+        self.last_signed_order = signed_order
         return True
 
+    def execute_paper_fill(
+        self,
+        signed_order: dict[str, Any],
+        next_bar_open: float,
+    ) -> tuple[float, float, float, int]:
+        """Route approved signed order through PaperBroker signature, compliance, slippage, and SL/TP re-anchoring."""
+        verify_order_signature(signed_order)
+        side = str(signed_order["side"]).upper()
+        qty = int(signed_order["qty"])
+        self._compliance.validate_product_side(side, str(signed_order.get("product", "MIS")))
+        self._compliance.validate_leverage(float(signed_order.get("leverage", 5.0)), str(signed_order.get("segment", "EQUITY")))
+
+        slip = self.paper_broker.slippage_pct
+        fill_px = round(next_bar_open * (1.0 + slip), 2) if side == "BUY" else round(next_bar_open * (1.0 - slip), 2)
+        orig_px = float(signed_order["price"])
+        orig_sl = float(signed_order["sl"])
+        orig_tp = float(signed_order["tp"])
+        if side == "BUY":
+            sl = round(fill_px - max(0.01, orig_px - orig_sl), 2)
+            tp = round(fill_px + max(0.01, orig_tp - orig_px), 2)
+        else:
+            sl = round(fill_px + max(0.01, orig_sl - orig_px), 2)
+            tp = round(fill_px - max(0.01, orig_px - orig_tp), 2)
+        return fill_px, sl, tp, qty
+
     def record_fill(self, sym: str, pos: dict[str, Any]) -> None:
+        if "sector" not in pos:
+            pos["sector"] = SECTOR_BY_SYMBOL.get(sym, "OTHER")
         self.open_positions[sym] = pos
         self.daily_trades += 1
 
@@ -271,6 +363,7 @@ class ReplayRiskGuard:
         self.open_positions = {}
         self._frozen = False
         self._freeze_reason = ""
+        self._redis.delete("macros:freeze:kill_switch")
 
 
 def run_session(
@@ -410,17 +503,16 @@ def run_session(
             if not approved:
                 continue
 
-            fill_info = compute_next_bar_entry(
-                candles_by_sym.get(sym, []), cur_t=cur_t,
-                side=prop.side, prop_entry=prop.entry_price, prop_sl=prop.sl, prop_tp=prop.tp,
-            )
-            if fill_info is None:
+            signed = guard.last_signed_order
+            next_end = cur_t + timedelta(minutes=5)
+            next_bars = [c for c in candles_by_sym.get(sym, []) if cur_t <= c.ts < next_end]
+            if not next_bars or signed is None:
                 continue
 
-            entry_bar_ts, fill_px, sl, tp = fill_info
+            fill_px, sl, tp, approved_qty = guard.execute_paper_fill(signed, float(next_bars[0].open))
             pos = {
                 "strategy": prop.strategy, "side": prop.side.upper(),
-                "qty": qty, "signal_ts": cur_t, "entry_bar_ts": entry_bar_ts,
+                "qty": approved_qty, "signal_ts": cur_t, "entry_bar_ts": cur_t,
                 "entry": fill_px, "sl": sl, "tp": tp,
             }
             guard.record_fill(sym, pos)
