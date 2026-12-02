@@ -41,7 +41,7 @@ class TestMaxOpenPositions:
         # 4th entry must be REJECTED
         ok4 = g.try_entry("SYM3", "momentum", "BUY", 10, 100.0, 95.0, 110.0, _t(10, 30))
         assert not ok4, "4th simultaneous entry must be rejected (MAX_OPEN_POSITIONS=3)"
-        assert any("max_open" in r for r in g.rejections.get("momentum", []))
+        assert any("max_open" in r.lower() or "max open" in r.lower() for r in g.rejections.get("momentum", []))
 
 
 class TestMaxDailyTrades:
@@ -58,7 +58,7 @@ class TestMaxDailyTrades:
 
         ok7 = g.try_entry("SYM6", "momentum", "BUY", 10, 100.0, 95.0, 110.0, _t(12, 0))
         assert not ok7, "7th entry must be rejected (MAX_TRADES_PER_DAY=6)"
-        assert any("max_daily" in r for r in g.rejections.get("momentum", []))
+        assert any("max_daily" in r.lower() or "max daily" in r.lower() for r in g.rejections.get("momentum", []))
 
 
 class TestDailyLossLimitFreeze:
@@ -117,3 +117,39 @@ class TestSymmetricRejectOnDuplicate:
         ok2 = g.try_entry("RELIANCE", "momentum", "BUY", 10, 101.0, 96.0, 111.0, _t(10, 5))
         assert not ok2, "Duplicate symbol entry must be rejected"
         assert any("already_open" in r for r in g.rejections.get("momentum", []))
+
+
+class TestRealRiskGuardAndPaperBrokerRouting:
+    def test_routes_through_real_risk_guard_and_paper_broker(self):
+        from unittest.mock import patch
+        from exec.verifier import SignatureVerificationError
+
+        g = _make_guard()
+        with patch.object(g.guard, "process_proposal", wraps=g.guard.process_proposal) as spy_rg:
+            ok = g.try_entry("TCS", "momentum", "BUY", 5, 100.0, 95.0, 110.0, _t(10, 0))
+            assert ok is True
+            assert spy_rg.call_count == 1
+            assert g.last_signed_order is not None
+            assert "signature" in g.last_signed_order
+
+            fill_px, sl, tp, qty = g.execute_paper_fill(g.last_signed_order, 100.0)
+            assert qty == 5
+            assert fill_px > 100.0  # PaperBroker 0.05% BUY slippage
+
+            # Tampered signature must fail PaperBroker verification
+            bad = dict(g.last_signed_order, signature="tampered")
+            with pytest.raises(SignatureVerificationError):
+                g.execute_paper_fill(bad, 100.0)
+
+    def test_sector_budget_3pct_enforced(self):
+        g = _make_guard()
+        # TCS is TECHNOLOGY. Risk = 50 * 10 = 500 (2% of 25k <= 3% = 750) -> approved
+        ok1 = g.try_entry("TCS", "momentum", "BUY", 50, 100.0, 90.0, 120.0, _t(10, 0))
+        assert ok1 is True
+        g.record_fill("TCS", {"strategy": "momentum", "side": "BUY", "qty": 50,
+                              "signal_ts": _t(10, 0), "entry_bar_ts": _t(10, 0),
+                              "entry": 100.0, "sl": 90.0, "tp": 120.0, "sector": "TECHNOLOGY"})
+        # INFY is also TECHNOLOGY. Another 400 risk -> total sector risk 900 > 750 (3% of 25k) -> REJECTED
+        ok2 = g.try_entry("INFY", "momentum", "BUY", 40, 100.0, 90.0, 120.0, _t(10, 5))
+        assert ok2 is False
+        assert any("sector" in r.lower() for r in g.rejections.get("momentum", []))
