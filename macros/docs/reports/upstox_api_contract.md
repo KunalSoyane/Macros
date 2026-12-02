@@ -99,3 +99,59 @@
   - `2026-11-10` (Holiday): `NSE` absent from `data`.
   - `2026-12-01` (Regular): `NSE` `start_time=1796096700000` (09:15 IST), `end_time=1796119200000` (15:30 IST).
   - `status/NSE`: `{"status": "success", "data": {"exchange": "NSE", "status": "CLOSING_END", "last_updated": 1796121000017}}`
+
+---
+
+## Quote Freshness Rule (Updated — Replaces Earlier Proposal)
+- **Primary freshness:** Last `1m` candle timestamp (from `/v3/historical-candle/intraday/{key}/minutes/1` or Redis `candles:1m` / `candles:5m`).
+- **Secondary freshness:** `last_trade_time` (epoch ms from `/v3/market-quote/quotes`), used only as secondary confirmation (can lag on illiquid symbols).
+- **Ignored:** `quote.timestamp` — verified to be the API response wall-clock timestamp (e.g. `22:39:06+05:30` after market close), NOT market/exchange trade time.
+
+---
+
+# Part B — Account, Portfolio Stream, Charges/Margin & Sandbox
+
+| Endpoint | Method & Path | Headers | Auth Type | Static IP Required? | Observed Status | Observed Latency |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Funds & Margin V3 | `GET /v3/user/get-funds-and-margin` | `Accept: application/json`, `Api-Version: 3.0`, `Authorization: Bearer <REDACTED>` | Access Token | Yes | `200` | `91.4ms`–`155.5ms` |
+| Short-Term Positions V2 | `GET /v2/portfolio/short-term-positions` | `Accept: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | Yes | `200` (`data: []`) | `82.2ms`–`105.0ms` |
+| Order Book V2 | `GET /v2/order/retrieve-all` | `Accept: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | Yes | `200` (`data: []`) | `74.7ms`–`84.0ms` |
+| Trades for Day V2 | `GET /v2/order/trades/get-trades-for-day` | `Accept: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | Yes | `200` (`data: []`) | `60.4ms`–`65.8ms` |
+| Portfolio Stream Feed Auth | `GET /v2/feed/portfolio-stream-feed/authorize?update_types=order,position,holding` | `Accept: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | No (WebSocket) | `200` | `63.8ms`–`89.4ms` |
+| Brokerage Charges V2 | `GET /v2/charges/brokerage` | `Accept: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | No | `200` | `<150ms` |
+| Margin Calculator V2 | `POST /v2/charges/margin` | `Accept: application/json`, `Content-Type: application/json`, `Authorization: Bearer <REDACTED>` | Access Token | No | `200` (54/54) | `<200ms` |
+| Sandbox Order Place/Modify/Cancel | `POST /v2/order/place`, `PUT /v2/order/modify`, `DELETE /v2/order/cancel` on `https://api-sandbox.upstox.com` | `Accept: application/json`, `Authorization: Bearer <SANDBOX_REDACTED>` | Sandbox Token | No | **UNVERIFIED** (no `UPSTOX_SANDBOX_TOKEN` in `.env`) | — |
+
+### 7. Funds and Margin V3 (`GET /v3/user/get-funds-and-margin`)
+- **Official Doc URL:** `https://upstox.com/developer/api-documentation/v3/get-user-fund-and-margin`
+- **Required Header:** `Api-Version: 3.0` (consolidated across segments; no `segment` query param needed).
+- **Redacted Schema:**
+  ```json
+  {
+    "status": "<str>",
+    "data": {
+      "available_to_trade": {
+        "total": "<float>",
+        "cash_available_to_trade": {
+          "total": "<float>",
+          "cash": {"opening_balance": "<float>", "added_today": "<float>", "withdrawn_today": "<float>", "amount_from_stock_sale": "<float>", "unpaid_charges": "<int>"},
+          "margin_used": {"total": "<float>", "mtf": "<float>", "loss": {"total": "<float>", "realised": "<float>", "unrealised": "<float>"}, "span_exposure": "<float>", "cash_margin_var_elm": "<float>", "premium_present": "<float>", "delivery_margin": {"total": "<float>", "equity": "<float>", "fo_settlement": "<float>"}}
+        },
+        "pledge_available_to_trade": {"margin_from_pledge": {"total": "<float>", "equity": "<float>", "mutual_funds": "<float>"}, "margin_used": {"total": "<float>"}}
+      },
+      "unavailable_to_trade": {"cash_unavailable_to_trade": {"unsettled_profit": {"todays_profit": "<float>", "previous_days": "<float>"}}, "pledge_unavailable_to_trade": {"equity": "<float>", "mutual_funds": "<float>"}}
+    }
+  }
+  ```
+
+### 8. Portfolio Stream Feed (`GET /v2/feed/portfolio-stream-feed/authorize`)
+- **Official Doc URL:** `https://upstox.com/developer/api-documentation/get-portfolio-stream-feed`
+- **Observed:** `200 OK` (`63.8ms`–`89.4ms`), redirects to `wss://wsportfolioupdate-api.upstox.com/portfolio-stream-feeder/v2/upstox-developer-api/feeds`. Connected via `websockets` (`WS_CONNECTED=True`), received `[]` over 2s — **requires an active order/position/holding event to emit frames** (no periodic heartbeat frame).
+
+### 9. Charges (`GET /v2/charges/brokerage`) & Margin (`POST /v2/charges/margin`)
+- **Official Doc URLs:** `https://upstox.com/developer/api-documentation/get-brokerage`, `/post-margin`
+- **Redacted Sample (`HCLTECH SELL 89@1398.60`):**
+  ```json
+  {"status": "success", "data": {"charges": {"total": 59.37, "brokerage": 20.0, "taxes": {"gst": 4.31, "stt": 31.12, "stamp_duty": 0.0}, "other_charges": {"transaction": 3.82, "clearing": 0.0, "ipft": 0.0, "sebi_turnover": 0.12}}}}
+  ```
+- **54-Symbol MIS Margin:** `54/54` symbols checked in batches of 20; **0 symbols** had real MIS leverage `< 5.0x` (all `>= 5.0x`).
