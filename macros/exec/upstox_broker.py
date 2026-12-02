@@ -31,7 +31,12 @@ from core.alerts.discord import COLOR_GREEN, COLOR_RED, DiscordAlerter
 from core.data.db import get_db_session
 from core.data.instruments import get_tick_size, resolve_instrument_key, round_to_tick
 from core.data.models import AuditLog, Fill, Order, Position, Trade
-from core.data.upstox_client import UPSTOX_PROD_BASE, UpstoxClient, assert_order_host_allowed
+from core.data.upstox_client import (
+    UPSTOX_PROD_BASE,
+    ProductionOrderBlockedError,
+    UpstoxClient,
+    assert_order_host_allowed,
+)
 from exec.fees import calculate_single_leg_fee
 from exec.verifier import verify_order_signature
 from login.ip_guard import check_ip_whitelist
@@ -446,7 +451,10 @@ class UpstoxLiveBroker:
         if not broker_order_id:
             return expected_price, fallback_qty, "FILLED"
 
-        url = f"{UPSTOX_V2_BASE_URL}/order/details?order_id={broker_order_id}"
+        upstox_cli = getattr(self, "upstox_client", None)
+        base = upstox_cli.base_url if upstox_cli is not None else UPSTOX_PROD_BASE
+        assert_order_host_allowed(base, macros_env=getattr(settings, "MACROS_ENV", "paper"))
+        url = f"{base}/v2/order/details?order_id={broker_order_id}"
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
         # Attempt up to 3 quick polls (500ms intervals)
@@ -568,6 +576,8 @@ class UpstoxLiveBroker:
                                     "fill_price": float(ord_entry.get("average_price", 0.0) or 0.0),
                                     "status": status,
                                 }
+        except ProductionOrderBlockedError:
+            raise
         except Exception as exc:
             logger.debug("Upstox order retrieval idempotency check failed: %s", exc)
         return None

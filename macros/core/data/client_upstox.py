@@ -16,6 +16,7 @@ import redis
 
 from config import settings
 from core.data.instruments import resolve_instrument_key
+from core.data.upstox_client import CandlesV2Response, UpstoxClient, UpstoxSchemaError
 from core.data.validator import CandleData, CandleValidator
 from login.upstox_login import UPSTOX_TOKEN_REDIS_KEY, get_redis_client
 
@@ -53,6 +54,7 @@ class UpstoxDataClient:
 
     def __init__(self, redis_client: redis.Redis | None = None) -> None:
         self.redis_client = redis_client or get_redis_client()
+        self.upstox_client = UpstoxClient(redis_client=self.redis_client)
         self.validator = CandleValidator()
         self._timings_cache: dict[str, tuple[str, list[dict[str, Any]] | None]] = {}
         self._holidays_cache: tuple[str, list[dict[str, Any]]] | None = None
@@ -82,55 +84,20 @@ class UpstoxDataClient:
         max_attempts: int = 3,
         timeout: float = 10.0,
     ) -> httpx.Response:
-        """Bounded GET with exponential backoff and Retry-After support on 429/5xx."""
-        last_exc: Exception | None = None
-        endpoint = url.split("?")[0]
-        for attempt in range(max_attempts):
-            try:
-                with httpx.Client(timeout=timeout) as client:
-                    resp = client.get(url, headers=headers)
-                self.last_fetch_meta[symbol] = {
-                    "endpoint": endpoint,
-                    "http_status": resp.status_code,
-                    "body_prefix": self._redact_body_prefix(resp.text, 200),
-                    "attempt": attempt + 1,
-                }
-                if resp.status_code in (401, 403):
-                    raise MarketDataAuthError(resp.status_code, symbol)
-                if resp.status_code == 429 or 500 <= resp.status_code < 600:
-                    if attempt < max_attempts - 1:
-                        retry_after = resp.headers.get("Retry-After")
-                        try:
-                            delay = min(5.0, max(0.1, float(retry_after))) if retry_after else (0.5 * (2**attempt))
-                        except ValueError:
-                            delay = 0.5 * (2**attempt)
-                        logger.warning(
-                            "Upstox HTTP %d for %s (attempt %d/%d) — retrying in %.2fs",
-                            resp.status_code, symbol, attempt + 1, max_attempts, delay,
-                        )
-                        time.sleep(delay)
-                        continue
-                return resp
-            except (MarketDataAuthError, MarketDataUnreachableError):
-                raise
-            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
-                last_exc = exc
-                self.last_fetch_meta[symbol] = {
-                    "endpoint": endpoint,
-                    "http_status": "NET_ERR",
-                    "body_prefix": self._redact_body_prefix(str(exc), 200),
-                    "attempt": attempt + 1,
-                }
-                if attempt < max_attempts - 1:
-                    delay = 0.5 * (2**attempt)
-                    logger.warning(
-                        "Upstox network error for %s (attempt %d/%d): %s — retrying in %.2fs",
-                        symbol, attempt + 1, max_attempts, exc, delay,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise MarketDataUnreachableError(symbol, str(exc)) from exc
-        raise MarketDataUnreachableError(symbol, str(last_exc or "exhausted retries"))
+        """Bounded GET routed through UpstoxClient with exponential backoff and Retry-After support."""
+        return self.upstox_client.raw_get_with_retry(
+            url=url,
+            headers=headers,
+            symbol=symbol,
+            max_attempts=max_attempts,
+            timeout=timeout,
+            http_client_cls=httpx.Client,
+            sleep_fn=time.sleep,
+            redact_fn=self._redact_body_prefix,
+            meta_store=self.last_fetch_meta,
+            auth_exc_cls=MarketDataAuthError,
+            unreach_exc_cls=MarketDataUnreachableError,
+        )
 
     def get_access_token(self) -> str | None:
         """Fetch active daily access token from Redis, with fallback to environment variable."""
@@ -196,7 +163,10 @@ class UpstoxDataClient:
         try:
             resp = self._get_with_retry(url, headers, symbol, timeout=10.0)
             if resp.status_code == 200:
-                data = resp.json().get("data", {}).get("candles", [])
+                try:
+                    data = CandlesV2Response.model_validate(resp.json()).data.candles
+                except Exception as verr:
+                    raise UpstoxSchemaError(f"Candle schema drift for {symbol}: {verr}") from verr
                 candles: list[CandleData] = []
                 for row in data:
                     ts = datetime.fromisoformat(row[0])
@@ -254,7 +224,10 @@ class UpstoxDataClient:
         try:
             resp = self._get_with_retry(url, headers, symbol, timeout=10.0)
             if resp.status_code == 200:
-                data = resp.json().get("data", {}).get("candles", [])
+                try:
+                    data = CandlesV2Response.model_validate(resp.json()).data.candles
+                except Exception as verr:
+                    raise UpstoxSchemaError(f"Candle schema drift for {symbol}: {verr}") from verr
                 candles: list[CandleData] = []
                 for row in data:
                     ts = datetime.fromisoformat(row[0])
