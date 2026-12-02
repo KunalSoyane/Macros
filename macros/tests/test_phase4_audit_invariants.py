@@ -370,7 +370,8 @@ def test_invariant_6_order_failure_partial_fill_and_idempotency():
     mock_redis = MagicMock()
     mock_redis.get.return_value = b"live_token_ok"
     mock_alerter = MagicMock()
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
 
     key_hex = settings.RISK_SIGNING_KEY.get_secret_value() or ("a" * 64)
     order_dict = {
