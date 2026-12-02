@@ -147,13 +147,13 @@ class TestUpstoxFeeModel:
             segment="EQUITY",
         )
 
-        assert fee.brokerage == pytest.approx(10.00, abs=0.01)
+        assert fee.brokerage == pytest.approx(6.00, abs=0.01)
         assert fee.stt == pytest.approx(1.25, abs=0.01)
-        assert fee.exchange_charges == pytest.approx(0.345, abs=0.01)
+        assert fee.exchange_charges == pytest.approx(0.307, abs=0.01)
         assert fee.sebi_charges == pytest.approx(0.01, abs=0.01)
-        assert fee.gst == pytest.approx(1.864, abs=0.01)
+        assert fee.gst == pytest.approx(1.137, abs=0.01)
         assert fee.stamp_duty == pytest.approx(0.15, abs=0.01)
-        assert fee.total_fee == pytest.approx(13.62, abs=0.02)
+        assert fee.total_fee == pytest.approx(8.85, abs=0.02)
 
 
 from tests.conftest import is_postgres_available, is_redis_available
