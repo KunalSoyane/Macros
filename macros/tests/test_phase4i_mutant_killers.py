@@ -286,7 +286,10 @@ class TestPositionManagerMutantKillers:
             mock_sess.scalars.return_value.all.return_value = []
             mock_db.return_value.__enter__.return_value = mock_sess
             pm.scan_open_positions()
-        assert any("Past 15:00, flat. Idling" in str(c) for c in mock_info.call_args_list)
+        assert any(
+            "Past 15:00, flat. Idling" in (c.args[0] % c.args[1:] if len(c.args) > 1 else str(c))
+            for c in mock_info.call_args_list
+        )
 
     def test_m3_squareoff_boundary_at_15_20(self):
         """M3: At exact 15:20:00 IST, open MIS equity position must trigger EOD squareoff (>= not >)."""
