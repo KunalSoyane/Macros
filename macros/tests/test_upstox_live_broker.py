@@ -46,7 +46,8 @@ def test_missing_access_token_raises():
     mock_redis.get.return_value = None
     mock_alerter = MagicMock()
 
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
     signed_order = _create_signed_order()
 
     with patch.dict("os.environ", {"UPSTOX_ACCESS_TOKEN": ""}, clear=False):
@@ -62,7 +63,8 @@ def test_invalid_signature_rejected():
     mock_redis.get.return_value = b"test_token_123"
     mock_alerter = MagicMock()
 
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
     signed_order = _create_signed_order()
     signed_order["signature"] = "deadbeef" * 8  # Corrupted signature
 
@@ -92,7 +94,8 @@ def test_successful_order_execution():
     mock_redis.get.return_value = b"test_token_123"
     mock_alerter = MagicMock()
 
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
     signed_order = _create_signed_order(price=2500.0, sl=2450.0, tp=2600.0)
 
     # Mock Upstox HTTP responses
@@ -158,7 +161,8 @@ def test_order_rejection_by_broker():
     mock_redis.get.return_value = b"test_token_123"
     mock_alerter = MagicMock()
 
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
     signed_order = _create_signed_order()
 
     mock_post_resp = MagicMock()
@@ -190,7 +194,8 @@ def test_place_exit_order_success():
     mock_redis.get.return_value = b"test_token_123"
     mock_alerter = MagicMock()
 
-    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter)
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
+    broker = UpstoxLiveBroker(redis_client=mock_redis, alerter=mock_alerter, base_url=UPSTOX_SANDBOX_BASE)
 
     mock_post_resp = MagicMock()
     mock_post_resp.status_code = 200

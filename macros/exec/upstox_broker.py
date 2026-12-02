@@ -31,6 +31,7 @@ from core.alerts.discord import COLOR_GREEN, COLOR_RED, DiscordAlerter
 from core.data.db import get_db_session
 from core.data.instruments import get_tick_size, resolve_instrument_key, round_to_tick
 from core.data.models import AuditLog, Fill, Order, Position, Trade
+from core.data.upstox_client import UPSTOX_PROD_BASE, UpstoxClient, assert_order_host_allowed
 from exec.fees import calculate_single_leg_fee
 from exec.verifier import verify_order_signature
 from login.ip_guard import check_ip_whitelist
@@ -56,10 +57,12 @@ class UpstoxLiveBroker:
         redis_client: redis.Redis | None = None,
         alerter: DiscordAlerter | None = None,
         poll_timeout_sec: float | None = None,
+        base_url: str = UPSTOX_PROD_BASE,
     ) -> None:
         self.r = redis_client or get_redis_client()
         self.alerter = alerter or DiscordAlerter()
         self.poll_timeout_sec = poll_timeout_sec or float(getattr(settings, "UPSTOX_POLL_TIMEOUT_SEC", 10.0))
+        self.upstox_client = UpstoxClient(redis_client=self.r, base_url=base_url, timeout=self.poll_timeout_sec)
 
     def _get_access_token(self) -> str:
         """Fetch active daily access token from Redis, or raise BrokerAuthError."""
@@ -173,8 +176,11 @@ class UpstoxLiveBroker:
             symbol, instrument_key, side, qty, order_type, limit_price, upstox_product,
         )
 
-        # 6. Call Upstox API
-        url = f"{UPSTOX_V2_BASE_URL}/order/place"
+        # 6. Call Upstox API (guarded by UpstoxClient paper-mode order-host guard)
+        upstox_cli = getattr(self, "upstox_client", None)
+        base = upstox_cli.base_url if upstox_cli is not None else UPSTOX_PROD_BASE
+        assert_order_host_allowed(base, macros_env=getattr(settings, "MACROS_ENV", "paper"))
+        url = f"{base}/v2/order/place"
         now = datetime.now(timezone.utc)
         broker_order_id = ""
 
@@ -398,7 +404,10 @@ class UpstoxLiveBroker:
             symbol, exit_side, quantity, reason,
         )
 
-        url = f"{UPSTOX_V2_BASE_URL}/order/place"
+        upstox_cli = getattr(self, "upstox_client", None)
+        base = upstox_cli.base_url if upstox_cli is not None else UPSTOX_PROD_BASE
+        assert_order_host_allowed(base, macros_env=getattr(settings, "MACROS_ENV", "paper"))
+        url = f"{base}/v2/order/place"
         try:
             with httpx.Client(timeout=self.poll_timeout_sec) as client:
                 resp = client.post(url, headers=headers, json=payload)
@@ -539,7 +548,10 @@ class UpstoxLiveBroker:
         try:
             token = self._get_access_token()
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-            url = f"{UPSTOX_V2_BASE_URL}/order/retrieve-all"
+            upstox_cli = getattr(self, "upstox_client", None)
+            base = upstox_cli.base_url if upstox_cli is not None else UPSTOX_PROD_BASE
+            assert_order_host_allowed(base, macros_env=getattr(settings, "MACROS_ENV", "paper"))
+            url = f"{base}/v2/order/retrieve-all"
             with httpx.Client(timeout=self.poll_timeout_sec) as client:
                 resp = client.get(url, headers=headers)
                 if resp.status_code == 200:
