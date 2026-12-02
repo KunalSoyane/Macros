@@ -226,3 +226,74 @@ def test_s01_models_ignore_extra_fields_and_fail_on_missing_renamed_required():
     tr_renamed["data"][0]["trade_id_v2"] = tr_renamed["data"][0].pop("trade_id")
     with pytest.raises(ValidationError):
         TradesDayV2Response.model_validate(tr_renamed)
+
+
+def test_b5_transport_guard_blocks_all_order_calls_to_prod_in_paper_mode():
+    """B5: Patch httpx transport to record EVERY outbound host; fail if any order place/modify/cancel/poll reaches api.upstox.com in paper mode."""
+    from types import SimpleNamespace
+    import httpx
+    from exec.upstox_broker import UpstoxLiveBroker
+
+    recorded_hosts: list[str] = []
+
+    def spy_handle_request(self, request):
+        recorded_hosts.append(request.url.host)
+        raise AssertionError(f"Outbound HTTP request leaked to {request.url} in paper mode!")
+
+    fake_s = SimpleNamespace(
+        LIVE_TRADING_ARMED=True,
+        MACROS_ENV="paper",
+        UPSTOX_ORDER_TYPE="LIMIT",
+        UPSTOX_POLL_TIMEOUT_SEC=10.0,
+    )
+    mock_r = MagicMock()
+    mock_r.get.return_value = b"tok"
+    broker = UpstoxLiveBroker(redis_client=mock_r, alerter=MagicMock())
+    client = UpstoxClient(redis_client=mock_r, max_attempts=1)
+
+    with patch.object(httpx.HTTPTransport, "handle_request", spy_handle_request), \
+         patch("core.data.upstox_client.settings", fake_s), \
+         patch("exec.upstox_broker.settings", fake_s), \
+         patch("exec.upstox_broker.verify_order_signature", return_value=True), \
+         patch("exec.upstox_broker.check_ip_whitelist", return_value=True), \
+         patch("exec.upstox_broker._compliance.validate_leverage"), \
+         patch("exec.upstox_broker.resolve_instrument_key", return_value="NSE_EQ|INE002A01018"), \
+         patch("exec.upstox_broker.get_tick_size", return_value=0.10):
+        with pytest.raises(ProductionOrderBlockedError):
+            client.place_order({"instrument_token": "NSE_EQ|INE002A01018"}, token="tok")
+        with pytest.raises(ProductionOrderBlockedError):
+            client.modify_order({"order_id": "1"}, token="tok")
+        with pytest.raises(ProductionOrderBlockedError):
+            client.cancel_order("1", token="tok")
+        with pytest.raises(ProductionOrderBlockedError):
+            broker.execute_order({
+                "order_id": "b5-ord-1", "symbol": "RELIANCE", "side": "BUY", "qty": 1,
+                "price": 1369.1, "sl": 1350.0, "tp": 1400.0, "order_type": "LIMIT",
+                "product": "MIS", "segment": "EQUITY", "leverage": 1.0, "signature": "sig",
+            })
+        with pytest.raises(ProductionOrderBlockedError):
+            broker.place_exit_order(
+                position_id=1, symbol="RELIANCE", side="SELL", quantity=1,
+                exit_price=1360.0, reason="STOP_LOSS",
+            )
+        with pytest.raises(ProductionOrderBlockedError):
+            broker._poll_order_fill("261202000000001", "tok", 1369.1, 1)
+        with pytest.raises(ProductionOrderBlockedError):
+            broker.check_exit_order_idempotency(position_id=1, symbol="RELIANCE")
+
+    assert "api.upstox.com" not in recorded_hosts
+    assert recorded_hosts == []
+
+
+def test_b5_candles_v2_response_ignores_extra_and_fails_on_missing_required():
+    """B5: CandlesV2Response ignores unknown extra fields and fails closed on missing/renamed required fields."""
+    from core.data.upstox_client import CandlesV2Response
+    from pydantic import ValidationError
+
+    valid = {"status": "success", "extra_top": 1, "data": {"candles": [["2026-12-01T09:15:00+05:30", 1, 2, 0.5, 1.5, 100]], "extra_nested": True}}
+    parsed = CandlesV2Response.model_validate(valid)
+    assert len(parsed.data.candles) == 1
+
+    renamed = {"status": "success", "data": {"bars": []}}
+    with pytest.raises(ValidationError):
+        CandlesV2Response.model_validate(renamed)

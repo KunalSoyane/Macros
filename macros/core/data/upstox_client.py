@@ -163,6 +163,15 @@ class OrderActionV2Response(_StrictBase):
     data: OrderActionData
 
 
+class CandlesPayload(_StrictBase):
+    candles: list[list[Any]]
+
+
+class CandlesV2Response(_StrictBase):
+    status: str | None = None
+    data: CandlesPayload
+
+
 class CircuitBreaker:
     """Simple consecutive-failure circuit breaker."""
 
@@ -376,3 +385,98 @@ class UpstoxClient:
             "DELETE", "/v2/order/cancel", token=token,
             params={"order_id": order_id}, schema=OrderActionV2Response, is_order=True,
         )
+
+    def raw_get_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        symbol: str,
+        max_attempts: int = 3,
+        timeout: float = 10.0,
+        http_client_cls: Any = None,
+        sleep_fn: Any = None,
+        redact_fn: Any = None,
+        meta_store: dict[str, dict[str, Any]] | None = None,
+        auth_exc_cls: type[Exception] | None = None,
+        unreach_exc_cls: type[Exception] | None = None,
+    ) -> httpx.Response:
+        """Bounded GET with circuit-breaker, IP-mismatch freeze detection, and per-symbol meta."""
+        if not self.breaker.allow_request():
+            raise UpstoxCircuitOpenError(f"Circuit open for {url}")
+
+        client_cls = http_client_cls or httpx.Client
+        sleeper = sleep_fn or time.sleep
+        redactor = redact_fn or (lambda b, limit=200: (b or "")[:limit])
+        auth_cls = auth_exc_cls or UpstoxAuthError
+        unreach_cls = unreach_exc_cls or UpstoxUnreachableError
+        endpoint = url.split("?")[0]
+        last_exc: Exception | None = None
+
+        for attempt in range(max_attempts):
+            try:
+                with client_cls(timeout=timeout) as client:
+                    resp = client.get(url, headers=headers)
+                if meta_store is not None:
+                    meta_store[symbol] = {
+                        "endpoint": endpoint,
+                        "http_status": resp.status_code,
+                        "body_prefix": redactor(resp.text, 200),
+                        "attempt": attempt + 1,
+                    }
+                ip_err = _detect_ip_whitelist_error(resp.status_code, resp.text)
+                if ip_err is not None:
+                    self._trigger_ip_freeze(ip_err[1])
+                    raise UpstoxIPNotWhitelistedError(resp.status_code, ip_err[0], ip_err[1])
+                if resp.status_code in (401, 403):
+                    if auth_exc_cls is not None:
+                        raise auth_cls(resp.status_code, symbol)
+                    raise UpstoxAuthError(resp.status_code, resp.text[:200])
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                    self.breaker.record_failure()
+                    if attempt < max_attempts - 1:
+                        retry_after = resp.headers.get("Retry-After")
+                        try:
+                            delay = min(5.0, max(0.1, float(retry_after))) if retry_after else (0.5 * (2**attempt))
+                        except ValueError:
+                            delay = 0.5 * (2**attempt)
+                        logger.warning(
+                            "Upstox HTTP %d for %s (attempt %d/%d) — retrying in %.2fs",
+                            resp.status_code, symbol, attempt + 1, max_attempts, delay,
+                        )
+                        sleeper(delay)
+                        continue
+                self.breaker.record_success()
+                return resp
+            except (UpstoxIPNotWhitelistedError, UpstoxAuthError):
+                raise
+            except Exception as exc:
+                if auth_exc_cls is not None and isinstance(exc, auth_exc_cls):
+                    raise
+                if unreach_exc_cls is not None and isinstance(exc, unreach_exc_cls):
+                    raise
+                if not isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError)):
+                    raise
+                last_exc = exc
+                self.breaker.record_failure()
+                if meta_store is not None:
+                    meta_store[symbol] = {
+                        "endpoint": endpoint,
+                        "http_status": "NET_ERR",
+                        "body_prefix": redactor(str(exc), 200),
+                        "attempt": attempt + 1,
+                    }
+                if attempt < max_attempts - 1:
+                    delay = 0.5 * (2**attempt)
+                    logger.warning(
+                        "Upstox network error for %s (attempt %d/%d): %s — retrying in %.2fs",
+                        symbol, attempt + 1, max_attempts, exc, delay,
+                    )
+                    sleeper(delay)
+                    continue
+                if unreach_exc_cls is not None:
+                    raise unreach_cls(symbol, str(exc)) from exc
+                raise UpstoxUnreachableError(str(exc)) from exc
+
+        if unreach_exc_cls is not None:
+            raise unreach_cls(symbol, str(last_exc or "exhausted retries"))
+        raise UpstoxUnreachableError(str(last_exc or "exhausted retries"))
