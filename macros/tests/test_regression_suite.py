@@ -59,11 +59,11 @@ def test_regression_lt_short_entry_fees() -> None:
 
     # 1. Total fee via calculate_single_leg_fee
     fee = calculate_single_leg_fee(turnover, side=side, product=product, segment=segment)
-    assert pytest.approx(fee, abs=0.01) == 37.94
+    assert pytest.approx(fee, abs=0.01) == 37.72
 
     # 2. Detailed line-by-line fee components verification
-    brokerage = min(20.0, 0.001 * turnover)
-    exchange = 0.0000345 * turnover
+    brokerage = min(20.0, 0.0006 * turnover)
+    exchange = 0.0000307 * turnover
     sebi = 0.000001 * turnover
     gst = 0.18 * (brokerage + exchange + sebi)
     stt = 0.00025 * turnover  # sell leg
@@ -71,13 +71,13 @@ def test_regression_lt_short_entry_fees() -> None:
 
     assert pytest.approx(brokerage, abs=0.01) == 20.00
     assert pytest.approx(stt, abs=0.01) == 12.28
-    assert pytest.approx(exchange, abs=0.01) == 1.70
+    assert pytest.approx(exchange, abs=0.01) == 1.51
     assert pytest.approx(sebi, abs=0.01) == 0.05
-    assert pytest.approx(gst, abs=0.01) == 3.91
+    assert pytest.approx(gst, abs=0.01) == 3.88
     assert stamp == 0.0
 
     total_components = brokerage + exchange + sebi + gst + stt + stamp
-    assert pytest.approx(total_components, abs=0.01) == 37.94
+    assert pytest.approx(total_components, abs=0.01) == 37.72
 
 
 # ---------------------------------------------------------------------------
