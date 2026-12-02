@@ -62,8 +62,9 @@ for s in syms:
     ltt_ms = q.get('last_trade_time')
     ltt_dt = datetime.fromtimestamp(int(ltt_ms)/1000.0, tz=timezone.utc).astimezone(IST) if ltt_ms else None
     age = (now_utc - ltt_dt.astimezone(timezone.utc)).total_seconds() if ltt_dt else None
+    age_str = f'{age:.1f}s' if age is not None else 'None'
     c = httpx.get(f'https://api.upstox.com/v3/historical-candle/intraday/{quote(ik, safe=\"\")}/minutes/1', headers=h, timeout=10.0).json().get('data', {}).get('candles', [])
-    print(f'{s:12s} | ltt={ltt_dt.isoformat() if ltt_dt else None} | ltt_age={age:.1f}s | last_1m={c[0][0] if c else None}')
+    print(f'{s:12s} | ltt={ltt_dt.isoformat() if ltt_dt else None} | ltt_age={age_str} | last_1m={c[0][0] if c else None}')
 "
 ```
 

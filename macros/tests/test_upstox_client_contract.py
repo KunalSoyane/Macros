@@ -117,11 +117,12 @@ def test_u10_mutation_kill_paper_order_host_guard():
 
 def test_u10_check_exit_order_idempotency_accepted_but_unacknowledged():
     """Verify check_exit_order_idempotency detects an 'open' (accepted, unacknowledged fill) exit order."""
+    from core.data.upstox_client import UPSTOX_SANDBOX_BASE
     from exec.upstox_broker import UpstoxLiveBroker
 
     mock_r = MagicMock()
     mock_r.get.return_value = b"sbx_tok"
-    broker = UpstoxLiveBroker(redis_client=mock_r, alerter=MagicMock())
+    broker = UpstoxLiveBroker(redis_client=mock_r, alerter=MagicMock(), base_url=UPSTOX_SANDBOX_BASE)
 
     ob_payload = json.loads((FIXTURES / "order_book_v2.json").read_text())
     mock_resp = _mock_resp(200, ob_payload)
@@ -172,3 +173,56 @@ def test_u11_circuit_breaker_opens_after_consecutive_failures():
                 client.get_short_term_positions(token="tok")
         with pytest.raises(UpstoxCircuitOpenError):
             client.get_short_term_positions(token="tok")
+
+
+def test_s01_upstox_live_broker_blocks_prod_order_in_paper_mode():
+    """S0.1: UpstoxLiveBroker routed through UpstoxClient blocks api.upstox.com orders in paper mode."""
+    from types import SimpleNamespace
+    from exec.upstox_broker import UpstoxLiveBroker
+
+    mock_r = MagicMock()
+    mock_r.get.return_value = b"tok"
+    broker = UpstoxLiveBroker(redis_client=mock_r, alerter=MagicMock())
+    fake_s = SimpleNamespace(LIVE_TRADING_ARMED=True, MACROS_ENV="paper", UPSTOX_ORDER_TYPE="LIMIT", UPSTOX_POLL_TIMEOUT_SEC=10.0)
+
+    with patch("exec.upstox_broker.settings", fake_s), \
+         patch("exec.upstox_broker.verify_order_signature", return_value=True), \
+         patch("exec.upstox_broker.check_ip_whitelist", return_value=True), \
+         patch("exec.upstox_broker._compliance.validate_leverage"), \
+         patch("exec.upstox_broker.resolve_instrument_key", return_value="NSE_EQ|INE002A01018"), \
+         patch("exec.upstox_broker.get_tick_size", return_value=0.10), \
+         patch("httpx.Client.post") as mock_post:
+        with pytest.raises(ProductionOrderBlockedError):
+            broker.execute_order({
+                "order_id": "12345678-s01", "symbol": "RELIANCE", "side": "BUY", "qty": 1,
+                "price": 1369.1, "sl": 1350.0, "tp": 1400.0, "order_type": "LIMIT",
+                "product": "MIS", "segment": "EQUITY", "leverage": 1.0, "signature": "sig",
+            })
+        with pytest.raises(ProductionOrderBlockedError):
+            broker.place_exit_order(
+                position_id=1, symbol="RELIANCE", side="SELL", quantity=1,
+                exit_price=1360.0, reason="STOP_LOSS",
+            )
+    mock_post.assert_not_called()
+
+
+def test_s01_models_ignore_extra_fields_and_fail_on_missing_renamed_required():
+    """S0.1: Pydantic models ignore unknown extra fields (extra='ignore') but fail on missing/renamed required."""
+    from pydantic import ValidationError
+
+    funds_extra = json.loads((FIXTURES / "funds_v3.json").read_text())
+    funds_extra["data"]["unknown_future_field"] = {"nested": 42}
+    parsed = FundsAndMarginV3Response.model_validate(funds_extra)
+    assert parsed.status == "success"
+
+    # Missing required field -> ValidationError
+    ob_missing = json.loads((FIXTURES / "order_book_v2.json").read_text())
+    del ob_missing["data"][0]["order_id"]
+    with pytest.raises(ValidationError):
+        OrderBookV2Response.model_validate(ob_missing)
+
+    # Renamed required field -> ValidationError
+    tr_renamed = json.loads((FIXTURES / "trades_day_v2.json").read_text())
+    tr_renamed["data"][0]["trade_id_v2"] = tr_renamed["data"][0].pop("trade_id")
+    with pytest.raises(ValidationError):
+        TradesDayV2Response.model_validate(tr_renamed)
