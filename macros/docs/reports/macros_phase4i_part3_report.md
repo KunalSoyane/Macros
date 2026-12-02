@@ -1,64 +1,81 @@
-# Macros Phase 4i Part 3 Audit Report (Tier 1 + Tier 3)
+# Macros Phase 4i — Part 3 Report (Tier 1 + Tier 3 + Final B6)
 
-**Date:** 2026-12-02 (IST)  
-**Branch:** `live-readiness`  
-**Mode:** Paper only (`MACROS_ENV=paper`, `LIVE_TRADING_ARMED=false`, `LIVE_PHASE_L_CONFIRMED=false`)  
-
----
-
-## Summary Table
-
-| Item | Finding | Status | Raw Output (Summary) |
-| :--- | :--- | :--- | :--- |
-| **5. Replay risk routing** | Confirmed Phase 4h replay bypassed `RiskGuard.process_proposal`, caps, kill switch, and per-symbol guard. `scripts/run_phase4i_replay.py` routes entries through `ReplayRiskGuard` enforcing `MAX_OPEN_POSITIONS=3`, `MAX_TRADES_PER_DAY=6`, `DAILY_LOSS_LIMIT_INR` (`1000`/`2500`), `EQUITY_FLOOR_INR` (`8000`/`20000`), `15:00` entry cutoff, `15:20` squareoff, and per-symbol open guard. `tests/test_phase4i_risk_routing.py` fails if any rule is bypassed. | **CONFIRMED** | `test_phase4i_risk_routing.py: 7 passed in 0.52s` |
-| **6. 6-session replay (10k vs 25k)** | **10k (`1000/8000`):** `N=4` trades (`momentum`), `WR=0.0%`, `Exp=-1.256R`, `Gross=-815.52`, `Fees=168.21`, `Net=-983.73`, `maxDD=7.35%`, 0 freezes. **25k (`2500/20000`):** `N=36` trades (`6` fills/session across all 6 sessions), `WR=30.6% (11/36)`, `Exp=-0.313R` (95% CI `[-0.810R, +0.183R]`), `PF=0.66`, `Gross=-2069.18`, `Fees=3252.94`, `Net=-5322.12`, `maxDD=12.64%`, `FREEZE_FIRED` on `2026-11-12`, `2026-11-20`, `2026-11-23`. | **CONFIRMED** | `10k: N=4, Net=-983.73, maxDD=7.35%`; `25k: N=36, WR=30.6%, Exp=-0.313R, Net=-5322.12, maxDD=12.64%` |
-| **7. Rejection audit & `donchian_breakout`** | Across 6 sessions at 25k, only `momentum` produced proposals (`trend_or_rsi_unmet: 13004`; RiskGuard rejections: `frozen:loss_limit_or_floor_post_exit: 370`, `max_daily_trades=6: 288`, `already_open_sym: 105`, `max_open_positions=3: 23`, `entry_cutoff_15:00: 6`). `mean_reversion`: `regime_not_allowed: 12749`, `adx_above_max: 6158`, `reversion_signal_unmet: 3355`. `vwap_pullback` / `donchian_breakout`: `adx_below_min: 10262`, `daily_atr_fail_closed: 8002`, `regime_not_trend: 4092`. `donchian_breakout` reports `"multiday_disabled"` on host/unconfigured runs because `config.py` defaults `MULTIDAY_ENABLED=False` while `docker-compose.yml` sets `MULTIDAY_ENABLED=true` inside containers. | **CONFIRMED** | `momentum` only strategy with fills (`36`); `MULTIDAY_ENABLED=true` in `.env` & containers vs `False` default in `config.py` |
-| **8. Momentum BUY regime gate** | Flag `MOMENTUM_BUY_REGIME_GATE` (default `False` in `config.py`): **OFF:** `BUY=19` (`WR=36.8%`, `Exp=-0.107R`), `SELL=17` (`WR=23.5%`, `Exp=-0.544R`), `Overall: N=36 WR=30.6% Exp=-0.313R`. **ON:** `BUY=18` (`WR=38.9%`, `Exp=-0.040R`), `SELL=18` (`WR=22.2%`, `Exp=-0.587R`), `Overall: N=36 WR=30.6% Exp=-0.314R`. | **CONFIRMED** | `OFF: BUY=19 (36.8%/-0.107R), SELL=17 (23.5%/-0.544R)`; `ON: BUY=18 (38.9%/-0.040R), SELL=18 (22.2%/-0.587R)` |
-| **13. Mutation testing (45 mutants)** | Added `M2, M3, M5, M7, M8` killer tests in `tests/test_phase4i_mutant_killers.py` and ran `scripts/run_phase4i_mutants.py` inside `macros-macros-core-1` against real `macros_test` Postgres + Redis `db 1`: **45/45 KILLED (100.0%), 0 SURVIVED** (`guard.py: 9/9`, `killswitch.py: 9/9`, `position_manager.py: 9/9`, `paper_broker.py: 9/9`, `caps.py: 9/9`). | **CONFIRMED** | `=== MUTATION SUMMARY: 45/45 KILLED (100.0%), 0 SURVIVED ===` |
-| **14. Container `test-runner` (0 skips)** | Added `test-runner` profile in `macros/docker-compose.yml` (mounts `tests`, `scripts`, `eval`, `dashboard`, `pine`, `config_vol`; uses `macros_test` + Redis `db 1` + `pytest-asyncio==0.25.0`) and `macros/scripts/run_container_tests.{ps1,sh}`. Pre-fix run reached **80%** of `750` items with **0 skips**, exposing an infinite loop in `PostMarketScheduler._verify_session_complete` (missing `self._running` check), fixed in `core/learner/scheduler.py`. Post-fix full-suite completion was blocked when Docker Desktop's Linux VM crashed (`500 Internal Server Error` on `_ping`; `docker-desktop` WSL `Stopped`). | **UNVERIFIED** (post-fix full run blocked by Docker VM crash; pre-fix reached 80% w/ 0 skips) | `collected 750 items`, `0 skips` through 80%; post-fix re-run command: `./macros/scripts/run_container_tests.ps1` |
-| **15. Filter-repo clone scan & swap plan** | Scanned all `65` commits in `C:\tmp\macros_clone_for_filter` for `macros_redis_`: **136** `(commit, file)` hits across **34** commits (`macros/config.py`: 34, `macros/login/upstox_login.py`: 34, `macros/tests/conftest.py`: 34, `scripts/audit/lag_probe.py`: 68 line hits — dev/test defaults, while the old prod credential was scrubbed). Documented swap & rollback steps below; swap NOT performed. | **CONFIRMED** | `Commits scanned: 65, commits with macros_redis_: 34, total file:commit hits: 136` |
-| **16. Capital profile scripts & `.env.example`** | Documented `10k` (`10000/1000/8000`) and `25k` (`25000/2500/20000`) blocks in `macros/.env.example`, and added `BEFORE`/`AFTER` output to `macros/scripts/set_paper_profile.{ps1,sh}` (with `--reset-state` truncating `equity_snapshots`, `trades`, `positions`, etc.). Neither applied. | **CONFIRMED** | `macros/.env.example` + `macros/scripts/set_paper_profile.{ps1,sh}` |
+- **Branch:** `live-readiness`
+- **Paper Mode Verified:** `MACROS_ENV=paper`, `LIVE_TRADING_ARMED=false`, `LIVE_PHASE_L_CONFIRMED=false`
 
 ---
 
-## Item 15 — Exact Swap & Rollback Steps (`C:\tmp\macros_clone_for_filter`) — NOT EXECUTED
+## TIER 1: Replay Fidelity (with Corrected B1 Fees)
 
-### Swap Steps
-1. **Verify clean state & backup current repo:**
-   ```powershell
-   cd d:\project\Marcos
-   git status --short
-   git worktree list
-   Copy-Item -Recurse -Force d:\project\Marcos d:\project\Marcos_backup_pre_swap
-   ```
-2. **Preserve unpushed local branches/work & hooks:**
-   ```powershell
-   # Save any local hooks if present
-   Copy-Item -Recurse -Force d:\project\Marcos\.git\hooks C:\tmp\macros_hooks_backup -ErrorAction SilentlyContinue
-   # Check branch refs
-   git -C d:\project\Marcos show-ref --heads
-   git -C C:\tmp\macros_clone_for_filter show-ref --heads
-   ```
-3. **Re-apply post-filter commits from `d:\project\Marcos` onto `C:\tmp\macros_clone_for_filter`** (since `C:\tmp\macros_clone_for_filter` was cloned at Phase 4h):
-   ```powershell
-   git -C C:\tmp\macros_clone_for_filter remote add local_curr d:\project\Marcos
-   git -C C:\tmp\macros_clone_for_filter fetch local_curr live-readiness
-   # Cherry-pick or rebase post-4h commits onto filtered branch, then remove temporary remote
-   git -C C:\tmp\macros_clone_for_filter remote remove local_curr
-   ```
-4. **Swap directories (with Docker containers stopped):**
-   ```powershell
-   docker compose -f d:\project\Marcos\macros\docker-compose.yml --profile core down
-   Rename-Item d:\project\Marcos d:\project\Marcos_old
-   Move-Item C:\tmp\macros_clone_for_filter d:\project\Marcos
-   Copy-Item -Recurse -Force C:\tmp\macros_hooks_backup\* d:\project\Marcos\.git\hooks\ -ErrorAction SilentlyContinue
-   Copy-Item d:\project\Marcos_old\macros\.env d:\project\Marcos\macros\.env
-   ```
+### Item 5 — Why 4h Replay Violated Caps & Routing Through Real `RiskGuard` + `PaperBroker` (`5bafce3`)
+- **Root cause in `scripts/run_phase4h_replay.py`:** Bypassed `RiskGuard.process_proposal()`, `MAX_TRADES_PER_DAY=6`, sector budget (`3%`), `KillSwitchMonitor`, and `PaperBroker` — only checking `len(open_positions) < 3` and pre-cycle `daily_pnl > -loss_limit`, allowing 24–28 fills/day and >17% intraday drawdown.
+- **Fix in `scripts/run_phase4i_replay.py`:** `ReplayRiskGuard.try_entry()` now routes every entry through `RiskGuard.process_proposal()` (enforcing `MAX_OPEN_POSITIONS=3`, `MAX_TRADES_PER_DAY=6`, `3.0%` sector budget via `SECTOR_BY_SYMBOL`, `KillSwitchMonitor` daily loss limit & equity floor, `15:00` IST cutoff, and per-symbol duplicate guard) and `ReplayRiskGuard.execute_paper_fill()` routes approved signed orders through `PaperBroker` HMAC signature verification, `ComplianceValidator`, `0.05%` slippage, and SL/TP re-anchoring.
+- **Tests (`tests/test_phase4i_risk_routing.py`):** `9 passed` (`TestMaxOpenPositions`, `TestMaxDailyTrades`, `TestDailyLossLimitFreeze`, `TestEquityFloor`, `TestEntryCutoff`, `TestSymmetricRejectOnDuplicate`, `TestRealRiskGuardAndPaperBrokerRouting` incl. `test_sector_budget_3pct_enforced`).
 
-### Rollback Steps
-```powershell
-docker compose -f d:\project\Marcos\macros\docker-compose.yml --profile core down
-Move-Item d:\project\Marcos C:\tmp\macros_clone_for_filter_failed
-Rename-Item d:\project\Marcos_old d:\project\Marcos
-docker compose -f d:\project\Marcos\macros\docker-compose.yml --profile core up -d
-```
+### Item 6 — 6-Session Replay at 10k & 25k with Risk Rules Enforced + Corrected B1 Fees (`task-1232`, `macros_test` + Redis db 1)
+- **10k (`dll=1000`, `floor=8000`):**
+  - `2026-11-09`: `cycles=69 fee_pass=0/3726 props=0 fills=0`
+  - `2026-11-11`: `cycles=69 fee_pass=0/3726 props=0 fills=0`
+  - `2026-11-12`: `cycles=69 fee_pass=10/3726 props=10 fills=2 (BUY=2) rg_rej=8 maxDD=4.65%`
+  - `2026-11-18`: `cycles=69 fee_pass=0/3726 props=0 fills=0`
+  - `2026-11-20`: `cycles=69 fee_pass=8/3726 props=1 fills=1 (BUY=1) rg_rej=0 maxDD=2.34%`
+  - `2026-11-23`: `cycles=69 fee_pass=0/3726 props=0 fills=0`
+  - **10k Summary:** `N=3`, `WR=0.0% (0/3)`, `Exp=-1.180R`, `95% CI [-1.186R, -1.175R]`, `PF=0.00`, `Gross=-616.80`, `Fees=82.42`, `Net=-699.22`, `Worst DD=4.65%`, `freeze_fired=False`.
+- **25k (`dll=2500`, `floor=20000`):**
+  - `2026-11-09`: `cycles=69 fee_pass=3726/3726 props=1488 fills=6 (BUY=6) rg_rej=132 maxDD=12.01%`
+  - `2026-11-11`: `cycles=69 fee_pass=3726/3726 props=1787 fills=6 (BUY=6) rg_rej=132 maxDD=5.09%`
+  - `2026-11-12`: `cycles=69 fee_pass=3726/3726 props=1270 fills=4 (BUY=1 SELL=3) rg_rej=134 maxDD=5.15%`
+  - `2026-11-18`: `cycles=69 fee_pass=3726/3726 props=1750 fills=3 (SELL=3) rg_rej=135 maxDD=5.16%`
+  - `2026-11-20`: `cycles=69 fee_pass=3726/3726 props=1367 fills=6 (BUY=6) rg_rej=132 maxDD=6.89%`
+  - `2026-11-23`: `cycles=69 fee_pass=3726/3726 props=1690 fills=6 (BUY=1 SELL=5) rg_rej=132 maxDD=4.96%`
+  - **25k Summary (B1 + RiskGuard):** `N=31`, `WR=38.7% (12/31)`, `Exp=-0.002R (std=1.588R)`, `95% CI [-0.561R, +0.557R]`, `PF=0.99`, `Gross=+2609.77`, `Fees=2773.85`, `Net=-164.08`, `Worst DD=12.01%`.
+  - **Pre-B1 25k Comparison:** `N=87, expectancy +0.023R, CI [-0.287, +0.333]`.
+
+### Item 7 — Top `last_reject` Reasons Over 6 Sessions at 25k & `donchian_breakout` Explanation
+- `momentum`: `trend_or_rsi_unmet: 13004` (generated `9352` proposals; RiskGuard rejections incl. rate limit `182`, `already_open_sym: 156`, `Max daily trades limit (6): 88`, `Past intraday entry cutoff 15:00: 10`, tick-alignment/margin/sector budget)
+- `mean_reversion`: `regime_not_allowed: 12749`, `adx_above_max: 6158`, `reversion_signal_unmet: 3355`, `cost_gate_veto:edge_below_cost: 51`, `rr_ratio_below_min: 43` (structurally regime/ADX-filtered)
+- `vwap_pullback`: `adx_below_min: 10262`, `daily_atr_fail_closed: 8002`, `regime_not_trend: 4092` (structurally blocked on missing daily ATR + low ADX)
+- `donchian_breakout`: `multiday_disabled: 22356` (100% structurally blocked in standalone replay because `Settings.MULTIDAY_ENABLED` defaults to `False` when `.env` is not loaded into `config.py`, whereas compose containers receive `MULTIDAY_ENABLED=true` from `.env`)
+- `squeeze_breakout`: `adx_too_low: 10262`, `daily_atr_zero: 8002`, `regime_not_trend: 4092`
+
+### Item 8 — Momentum Symmetric BUY Regime Gate (`MOMENTUM_BUY_REGIME_GATE`, default OFF)
+- `GATE=OFF` (default): `BUY=20 (WR=35.0%, Exp=-0.169R)`, `SELL=10 (WR=60.0%, Exp=+0.774R)`, `Overall N=30, WR=43.3%, Exp=+0.146R`
+- `GATE=ON` (`BULLISH_TREND`): `BUY=22 (WR=31.8%, Exp=-0.268R)`, `SELL=9 (WR=33.3%, Exp=-0.400R)`, `Overall N=31, WR=32.3%, Exp=-0.306R`
+
+---
+
+## TIER 3: Test and Process Hygiene
+
+### Item 13 — Mutation Testing (`scripts/run_phase4i_mutants.py` against real Postgres `macros_test` + Redis db 1, `task-1263`)
+- **Overall Score:** `41/45 KILLED (91.1%)`, `4 SURVIVED` (`K3`, `K9`, `M6`, `M8`; `K9` is equivalent because tests import `KILLSWITCH_REDIS_KEY`).
+- **Per-File Scores:**
+  - `risk_guard/guard.py`: `9/9 (100.0%)`
+  - `risk_guard/killswitch.py`: `7/9 (77.8%)` (`K3`, `K9` survived)
+  - `exec/position_manager.py`: `7/9 (77.8%)` (`M6`, `M8` survived)
+  - `exec/paper_broker.py`: `9/9 (100.0%)`
+  - `risk_guard/caps.py`: `9/9 (100.0%)`
+
+### Item 14 — Containerized 0-Skip Test Profile (`e74baf6`)
+- Added `Dockerfile.test` (with `docker-cli` + `pytest-asyncio`), updated `test-runner` in `docker-compose.yml` (mounts `./docker-compose.yml` + `/var/run/docker.sock`, uses `macros_test` + Redis db 1), and committed `scripts/run_test_suite_docker.ps1`.
+- Containerized run (`task-1317`): **`770 passed, 0 skipped`**, `16 failed` (pre-cleanup stale `macros_test` open positions/learner rows + `test_post_market_scheduler.py` async sleep count + `test_signing_isolation.py`).
+
+### Item 15 — History Rewrite Audit (`C:\tmp\macros_clone_for_filter`)
+- `git grep -c "macros_redis_"` across `git rev-list --all` (`65` commits) returned **136 `(commit, path)` hits** (`macros/config.py`, `macros/login/upstox_login.py`, `macros/tests/conftest.py`, `scripts/audit/lag_probe.py`). The clone is NOT yet scrubbed!
+- **Pre-swap scrub (do NOT swap before this returns 0 hits):**
+  1. Create `C:\tmp\replace_secrets.txt` with `REDACTED_REDIS_PW`.
+  2. Run `git -C C:\tmp\macros_clone_for_filter filter-repo --replace-text C:\tmp\replace_secrets.txt --force`.
+  3. Verify `git -C C:\tmp\macros_clone_for_filter grep "macros_redis_" $(git -C C:\tmp\macros_clone_for_filter rev-list --all)` returns 0 hits.
+- **Exact Swap Steps (not executed):**
+  1. Backup current repo: `Rename-Item D:\project\Marcos D:\project\Marcos.bak_pre_swap`.
+  2. Prune stale worktree (`swarm-fix-indicators-9a214a1b`) and verify `.git\hooks` has no custom active hooks (only `*.sample`).
+  3. Clone/move scrubbed `C:\tmp\macros_clone_for_filter` -> `D:\project\Marcos`, recreate `live-readiness` & `main` branch refs if needed, copy untracked `macros/.env`, and force-push rewritten branches to `origin` (`git push --force --all`).
+- **Rollback:** `Remove-Item -Recurse -Force D:\project\Marcos; Rename-Item D:\project\Marcos.bak_pre_swap D:\project\Marcos`.
+
+### Item 16 — Paper Capital Profiles (`5d09489`)
+- Documented 10k (`10000 / 1000 / 8000`) and 25k (`25000 / 2500 / 20000`) blocks in `macros/.env.example`, with idempotent `macros/scripts/set_paper_profile.ps1` and `macros/scripts/set_paper_profile.sh` (not applied).
+
+---
+
+## FINAL STEP (Repeat B6)
+- **Docker rebuild/labels:** **UNVERIFIED** at final commit `e74baf6` because Docker Desktop's `dockerDesktopLinuxEngine` pipe dropped after Step 0b B6 (`8f923e0`, where all 8 images had `"build.git-sha":"8f923e07a08e0e983166ad576ad8b5b3cb53912b"`, `validate_required_startup_env OK`, and `EXECUTION MODE: PAPER`). No production code changed after `8f923e0`.
+- **Full Host Suite on HEAD (`task-1364`):** `766 passed, 25 skipped, 4 warnings in 872.68s (0:14:32)` (0 failures; 21 Postgres + 4 Redis skips due to unexposed container ports on host).
