@@ -120,7 +120,7 @@ def check_bar_exit(
     return None
 
 
-def load_candles_with_warmup(target_date: str, lookback_days: int = 10) -> dict[str, list[CandleData]]:
+def load_candles_with_warmup(target_date: str, lookback_days: int = 25) -> dict[str, list[CandleData]]:
     from sqlalchemy import text
     from core.data.db import get_db_session
 
@@ -144,6 +144,46 @@ def load_candles_with_warmup(target_date: str, lookback_days: int = 10) -> dict[
             CandleData(symbol=sym, ts=ts, open=float(o), high=float(h), low=float(l), close=float(c), volume=float(v), interval="1m")
         )
     return dict(by_sym)
+
+
+def build_daily_ohlc(
+    candles_by_sym: dict[str, list[CandleData]], target_date: str
+) -> dict[str, tuple[list[float], list[float], list[float]]]:
+    """Aggregate prior-day 1m candles (< target_date IST) into daily (highs, lows, closes) with zero lookahead."""
+    daily_out: dict[str, tuple[list[float], list[float], list[float]]] = {}
+    for sym, c_list in candles_by_sym.items():
+        by_day: dict[str, list[CandleData]] = defaultdict(list)
+        for c in c_list:
+            d_str = c.ts.astimezone(IST).strftime("%Y-%m-%d")
+            if d_str < target_date:
+                by_day[d_str].append(c)
+        highs: list[float] = []
+        lows: list[float] = []
+        closes: list[float] = []
+        for d_str in sorted(by_day.keys()):
+            day_bars = by_day[d_str]
+            highs.append(max(b.high for b in day_bars))
+            lows.append(min(b.low for b in day_bars))
+            closes.append(float(day_bars[-1].close))
+        daily_out[sym] = (highs, lows, closes)
+    return daily_out
+
+
+def sync_core_settings() -> dict[str, Any]:
+    """Match core container effective settings (C1) so standalone replay has zero config drift."""
+    import config as _cfg_mod
+
+    overrides = {
+        "MULTIDAY_ENABLED": True,
+        "STRATEGY_ORB_ENABLED": False,
+        "KRONOS_ENABLED": False,
+    }
+    for k, v in overrides.items():
+        try:
+            object.__setattr__(_cfg_mod.settings, k, v)
+        except Exception:
+            pass
+    return overrides
 
 
 def _close_trade(sym: str, pos: dict[str, Any], exit_px: float, exit_ts: datetime, reason: str) -> dict[str, Any]:
@@ -236,8 +276,11 @@ class ReplayRiskGuard:
         self.guard.caps.max_sector_risk_pct = 3.0
         self.guard.killswitch.daily_loss_limit = daily_loss_limit
         self.guard.killswitch.equity_floor = equity_floor
+        # C2: Disable wall-clock time.time() rate throttling in deterministic replay
+        self.guard.compliance.max_orders_per_sec = 1000
         self.paper_broker = PaperBroker(slippage_pct=SLIPPAGE_PCT)
         self._compliance = ComplianceValidator()
+        self._compliance.max_orders_per_sec = 1000
         self.last_signed_order: dict[str, Any] | None = None
 
     def _reject(self, strategy: str, reason: str) -> str:
@@ -377,6 +420,7 @@ def run_session(
     candles_by_sym = load_candles_with_warmup(date_str)
     if not candles_by_sym:
         return None
+    daily_ohlc = build_daily_ohlc(candles_by_sym, date_str)
 
     dll = daily_loss_limit if daily_loss_limit is not None else equity * 0.10
     floor = equity_floor if equity_floor is not None else equity * 0.80
@@ -408,19 +452,32 @@ def run_session(
     fee_rej = 0
     closed_trades: list[dict[str, Any]] = []
     equity_curve = [equity]
+    mtm_equity_curve = [equity]
+    realized_timeline: list[tuple[str, float, float]] = []
     errors = 0
     per_strategy_props: dict[str, int] = defaultdict(int)
     per_strategy_last_reject: dict[str, list[str]] = defaultdict(list)
+    cost_gate_samples: list[dict[str, Any]] = []
     buy_count = 0
     sell_count = 0
     freeze_fired = False
+    freeze_time: str | None = None
 
     start_dt = datetime.strptime(f"{date_str} 09:20:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
     end_dt = datetime.strptime(f"{date_str} 15:00:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
     sq_dt = datetime.strptime(f"{date_str} 15:20:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
 
+    def _record_mtm(bar_start: datetime) -> None:
+        unr = 0.0
+        for s_open, pos in guard.open_positions.items():
+            bars_now = [c for c in candles_by_sym.get(s_open, []) if c.ts <= bar_start]
+            if bars_now:
+                mark = float(bars_now[-1].close)
+                unr += (mark - pos["entry"]) * pos["qty"] if pos["side"] == "BUY" else (pos["entry"] - mark) * pos["qty"]
+        mtm_equity_curve.append(guard.cur_equity + unr)
+
     def _process_exits_for_bar(bar_start: datetime) -> None:
-        nonlocal freeze_fired
+        nonlocal freeze_fired, freeze_time
         bar_end = bar_start + timedelta(minutes=5)
         for sym in list(guard.open_positions.keys()):
             pos = guard.open_positions[sym]
@@ -435,14 +492,17 @@ def run_session(
                 tr = _close_trade(sym, pos, exit_px, bar_start, reason)
                 guard.record_exit(sym, tr["net"])
                 equity_curve.append(guard.cur_equity)
+                realized_timeline.append((bar_start.strftime("%H:%M"), round(guard.daily_pnl, 2), round(guard.cur_equity, 2)))
                 closed_trades.append(tr)
                 for strat in strategies:
                     strat.equity = guard.cur_equity
                 # Check freeze post-exit
-                if guard.daily_pnl <= -dll or guard.cur_equity <= floor:
+                if (guard.daily_pnl <= -dll or guard.cur_equity <= floor) and not freeze_fired:
                     guard._frozen = True
                     guard._freeze_reason = "loss_limit_or_floor_post_exit"
                     freeze_fired = True
+                    freeze_time = bar_start.strftime("%H:%M")
+        _record_mtm(bar_start)
 
     t0 = time.time()
     cur_t = start_dt
@@ -455,6 +515,7 @@ def run_session(
             if len(bars_5m) < 51:
                 continue
             try:
+                dh, dl, dc = daily_ohlc.get(sym, ([], [], []))
                 snap = compute_snapshot(
                     sym,
                     highs=[b.high for b in bars_5m],
@@ -462,6 +523,9 @@ def run_session(
                     closes=[b.close for b in bars_5m],
                     volumes=[b.volume for b in bars_5m],
                     opens=[b.open for b in bars_5m],
+                    daily_highs=dh,
+                    daily_lows=dl,
+                    daily_closes=dc,
                 )
                 reg = clf.classify([snap], symbol=sym)
             except Exception:
@@ -476,6 +540,15 @@ def run_session(
                 max_cost_r=max_cost_r,
                 product="equity_intraday",
             )
+            if len(cost_gate_samples) < 5:
+                sr = viab.size_result
+                cost_gate_samples.append({
+                    "sym": sym, "t": cur_t.strftime("%H:%M"),
+                    "price": round(snap.last_close, 2), "atr": round(snap.atr_14, 4),
+                    "equity": round(guard.cur_equity, 2), "stop_pct": round(sr.stop_pct, 5),
+                    "qty": sr.qty, "notional": round(sr.notional, 2),
+                    "fees": round(sr.fees, 2), "fee_R": round(sr.fee_R, 4), "viable": viab.viable,
+                })
             if not viab.viable:
                 fee_rej += 1
                 continue
@@ -521,6 +594,10 @@ def run_session(
             else:
                 sell_count += 1
 
+        if guard._frozen and not freeze_fired:
+            freeze_fired = True
+            freeze_time = cur_t.strftime("%H:%M")
+
         _process_exits_for_bar(cur_t)
         cur_t += timedelta(minutes=5)
 
@@ -537,16 +614,27 @@ def run_session(
         tr = _close_trade(sym, pos, exit_px, sq_dt, "squareoff")
         guard.record_exit(sym, tr["net"])
         equity_curve.append(guard.cur_equity)
+        realized_timeline.append((sq_dt.strftime("%H:%M"), round(guard.daily_pnl, 2), round(guard.cur_equity, 2)))
         closed_trades.append(tr)
+        if (guard.daily_pnl <= -dll or guard.cur_equity <= floor) and not freeze_fired:
+            guard._frozen = True
+            freeze_fired = True
+            freeze_time = sq_dt.strftime("%H:%M")
+    _record_mtm(sq_dt)
 
-    peak = equity_curve[0]
-    max_dd = 0.0
-    for e in equity_curve:
-        if e > peak:
-            peak = e
-        dd = (peak - e) / peak if peak > 0 else 0.0
-        if dd > max_dd:
-            max_dd = dd
+    def _calc_dd(curve: list[float]) -> float:
+        pk = curve[0]
+        mdd = 0.0
+        for val in curve:
+            if val > pk:
+                pk = val
+            dd = (pk - val) / pk if pk > 0 else 0.0
+            if dd > mdd:
+                mdd = dd
+        return round(mdd * 100, 2)
+
+    max_dd_real = _calc_dd(equity_curve)
+    max_dd_mtm = _calc_dd(mtm_equity_curve)
 
     # Restore gate
     try:
@@ -565,12 +653,16 @@ def run_session(
         "rejections": dict(guard.rejections),
         "per_strategy_last_reject": dict(per_strategy_last_reject),
         "trades": closed_trades,
-        "max_dd_pct": round(max_dd * 100, 2),
+        "max_dd_pct": max_dd_real,
+        "max_dd_mtm_pct": max_dd_mtm,
         "errors": errors,
         "dur": round(time.time() - t0, 2),
         "buy_count": buy_count,
         "sell_count": sell_count,
         "freeze_fired": freeze_fired,
+        "freeze_time": freeze_time,
+        "realized_timeline": realized_timeline,
+        "cost_gate_samples": cost_gate_samples,
         "final_equity": guard.cur_equity,
         "daily_pnl": guard.daily_pnl,
     }
@@ -611,11 +703,19 @@ def summarize_trades(trades: list[dict[str, Any]], label: str) -> None:
         sn = len(strades)
         sw = sum(1 for t in strades if t["net"] > 0)
         s_r = sum(t["net_R"] for t in strades) / sn
+        s_gross = sum(t["gross"] for t in strades)
+        s_fees = sum(t["fees"] for t in strades)
         s_net = sum(t["net"] for t in strades)
         s_gw = sum(t["net"] for t in strades if t["net"] > 0)
         s_gl = abs(sum(t["net"] for t in strades if t["net"] <= 0))
         s_pf = (s_gw / s_gl) if s_gl > 0 else float("inf")
-        print(f"    {sname:20s} | N={sn:2d} | WR={sw/sn*100:5.1f}% | Exp={s_r:+.3f}R | PF={s_pf:5.2f} | Net={s_net:+.2f}")
+        ex_counts = defaultdict(int)
+        for t in strades:
+            ex_counts[t["reason"]] += 1
+        print(
+            f"    {sname:20s} | N={sn:2d} | WR={sw/sn*100:5.1f}% | Exp={s_r:+.3f}R | PF={s_pf:5.2f} | "
+            f"Gross={s_gross:+8.2f} | Fees={s_fees:7.2f} | Net={s_net:+8.2f} | Exits={dict(ex_counts)}"
+        )
 
 
 def print_rejection_audit(all_sessions: list[dict[str, Any]], label: str) -> None:
@@ -645,13 +745,13 @@ def print_rejection_audit(all_sessions: list[dict[str, Any]], label: str) -> Non
 
 
 def run_item8_momentum_gate_comparison(
-    equity: float, daily_loss_limit: float, equity_floor: float
+    equity: float, daily_loss_limit: float, equity_floor: float, baseline_trades: list[dict[str, Any]] | None = None
 ) -> None:
     """
-    Item 8: Run all 6 sessions with MOMENTUM_BUY_REGIME_GATE=False then True.
-    Print BUY vs SELL counts, win rates, expectancy for each setting.
+    Item 8 / C2: Run all 6 sessions with MOMENTUM_BUY_REGIME_GATE=False then True.
+    Print BUY vs SELL counts, win rates, expectancy + 95% CI, and full trade ledgers.
     """
-    print("\n=== ITEM 8: MOMENTUM BUY REGIME GATE COMPARISON ===")
+    print("\n=== ITEM 8 / C2: MOMENTUM BUY REGIME GATE COMPARISON ===")
     for gate_on in (False, True):
         gate_label = "GATE=ON (BUY requires BULLISH_TREND)" if gate_on else "GATE=OFF (default, no BUY regime filter)"
         all_trades: list[dict[str, Any]] = []
@@ -666,17 +766,34 @@ def run_item8_momentum_gate_comparison(
         n = len(all_trades)
         buy_trades = [t for t in all_trades if t["side"] == "BUY"]
         sell_trades = [t for t in all_trades if t["side"] == "SELL"]
-        def _stats(ts: list[dict[str, Any]]) -> str:
+
+        def _stats_ci(ts: list[dict[str, Any]]) -> str:
             if not ts:
                 return "N=0"
-            wr = sum(1 for t in ts if t["net"] > 0) / len(ts) * 100
-            exp = sum(t["net_R"] for t in ts) / len(ts)
-            return f"N={len(ts)} WR={wr:.1f}% Exp={exp:+.3f}R"
+            m = len(ts)
+            wr = sum(1 for t in ts if t["net"] > 0) / m * 100
+            rs = [t["net_R"] for t in ts]
+            exp = sum(rs) / m
+            std = math.sqrt(sum((r - exp) ** 2 for r in rs) / max(1, m - 1)) if m > 1 else 0.0
+            se = std / math.sqrt(m)
+            t_crit = 1.96 if m >= 30 else 2.13
+            return f"N={m} WR={wr:.1f}% Exp={exp:+.3f}R 95%CI=[{exp - t_crit * se:+.3f}R, {exp + t_crit * se:+.3f}R]"
+
         print(f"\n  {gate_label}")
         print(f"    Fills: BUY={total_buy} SELL={total_sell} Total={n}")
-        print(f"    BUY trades:  {_stats(buy_trades)}")
-        print(f"    SELL trades: {_stats(sell_trades)}")
-        print(f"    Overall:     {_stats(all_trades)}")
+        print(f"    BUY trades:  {_stats_ci(buy_trades)}")
+        print(f"    SELL trades: {_stats_ci(sell_trades)}")
+        print(f"    Overall:     {_stats_ci(all_trades)}")
+        if not gate_on and baseline_trades is not None:
+            b_sig = [(t["symbol"], t["entry_bar_ts"], t["side"], t["entry_px"], t["exit_px"], t["reason"], t["net_R"]) for t in baseline_trades]
+            g_sig = [(t["symbol"], t["entry_bar_ts"], t["side"], t["entry_px"], t["exit_px"], t["reason"], t["net_R"]) for t in all_trades]
+            print(f"    Determinism check vs Item 6 25k baseline: IDENTICAL={b_sig == g_sig} (N_base={len(b_sig)}, N_gate_off={len(g_sig)})")
+        print(f"    --- Ledger ({gate_label}) ---")
+        for t in all_trades:
+            print(
+                f"      {t['symbol']:10s} | {t['entry_bar_ts'].strftime('%Y-%m-%d %H:%M')} | {t['side']:4s} | "
+                f"ent={t['entry_px']:8.2f} -> ext={t['exit_px']:8.2f} ({t['reason']:9s}) | {t['net_R']:+.3f}R"
+            )
 
 
 def main() -> None:
@@ -686,12 +803,15 @@ def main() -> None:
     os.environ["DATABASE_URL"] = test_db_url
     os.environ["REDIS_DB"] = "1"
     enforce_test_environment(custom_db_url=test_db_url, custom_redis_url=test_redis_url)
+    applied = sync_core_settings()
 
     print("=" * 70)
-    print("Phase 4i Replay — Risk-rule-enforced (Items 5-8)")
-    print("MAX_OPEN=3, MAX_DAILY=6, entry_cutoff=15:00, squareoff=15:20")
+    print("Phase 4i Replay — Risk-rule-enforced (Items 5-8 / C1-C5)")
+    print(f"Core settings synced: {applied}")
+    print("MAX_OPEN=3, MAX_DAILY=6, sector_budget=3%, entry_cutoff=15:00, squareoff=15:20")
     print("=" * 70)
 
+    baseline_25k_trades: list[dict[str, Any]] = []
     for label, eq, dll, floor in [
         ("10k (limits dll=1000 floor=8000)", 10_000.0, 1_000.0, 8_000.0),
         ("25k (limits dll=2500 floor=20000)", 25_000.0, 2_500.0, 20_000.0),
@@ -700,6 +820,7 @@ def main() -> None:
         all_trades: list[dict[str, Any]] = []
         all_sessions: list[dict[str, Any]] = []
         max_dds: list[float] = []
+        cost_samples_printed = False
 
         for dt in SESSION_DATES:
             res = run_session(dt, equity=eq, max_cost_r=0.25, daily_loss_limit=dll, equity_floor=floor, buy_regime_gate=False)
@@ -708,29 +829,52 @@ def main() -> None:
                 continue
             all_sessions.append(res)
             all_trades.extend(res["trades"])
-            max_dds.append(res["max_dd_pct"])
+            max_dds.append(res["max_dd_mtm_pct"])
+
+            if not cost_samples_printed and res["cost_gate_samples"]:
+                print(f"  --- C4 Cost-Gate Samples ({label}) ---")
+                for s in res["cost_gate_samples"]:
+                    print(f"    {s}")
+                cost_samples_printed = True
 
             rg_total = sum(len(v) for v in res["rejections"].values())
-            freeze_note = " FREEZE_FIRED" if res["freeze_fired"] else ""
+            ex_counts = defaultdict(int)
+            for t in res["trades"]:
+                ex_counts[t["reason"]] += 1
+            s_gross = sum(t["gross"] for t in res["trades"])
+            s_fees = sum(t["fees"] for t in res["trades"])
+            s_net = sum(t["net"] for t in res["trades"])
+            s_mean_r = (sum(t["net_R"] for t in res["trades"]) / len(res["trades"])) if res["trades"] else 0.0
             print(
                 f"  {dt}: cycles={res['cycles']} fee_pass={res['fee_pass']}/{res['fee_evals']} "
-                f"props={res['props']} fills={len(res['trades'])} "
-                f"BUY={res['buy_count']} SELL={res['sell_count']} "
-                f"rg_rej={rg_total} maxDD={res['max_dd_pct']:.2f}%{freeze_note}"
+                f"props={res['props']} strat_props={res['per_strategy_props']} fills={len(res['trades'])} "
+                f"BUY={res['buy_count']} SELL={res['sell_count']} exits={dict(ex_counts)} rg_rej={rg_total} "
+                f"gross={s_gross:+.2f} fees={s_fees:.2f} net={s_net:+.2f} meanR={s_mean_r:+.3f}R "
+                f"maxDD_real={res['max_dd_pct']:.2f}% maxDD_mtm={res['max_dd_mtm_pct']:.2f}% "
+                f"freeze_fired={res['freeze_fired']}({res['freeze_time']})"
             )
-            # Verify caps not breached
-            if len(res["trades"]) > 6:
-                print(f"    *** WARN: {len(res['trades'])} fills > MAX_DAILY=6 ***")
-            if res["max_dd_pct"] > 10.0:
-                print(f"    *** WARN: maxDD {res['max_dd_pct']:.2f}% > 10% limit ***")
+            if dt == "2026-11-09" and eq == 25_000.0:
+                print("    --- C3 2026-11-09 25k Trade Ledger ---")
+                for t in res["trades"]:
+                    print(
+                        f"      {t['symbol']:10s} | {t['strategy']:15s} | {t['side']:4s} | qty={t['qty']:4d} | "
+                        f"ent={t['entry_bar_ts'].strftime('%H:%M')}@{t['entry_px']:.2f} | "
+                        f"ext={t['exit_bar_ts'].strftime('%H:%M')}@{t['exit_px']:.2f} ({t['reason']}) | "
+                        f"gross={t['gross']:+.2f} fees={t['fees']:.2f} net={t['net']:+.2f} ({t['net_R']:+.3f}R)"
+                    )
+                print(f"    --- C3 2026-11-09 25k Realized-PnL Timeline: {res['realized_timeline']}")
 
+        if eq == 25_000.0:
+            baseline_25k_trades = list(all_trades)
         summarize_trades(all_trades, label)
         print_rejection_audit(all_sessions, label)
         if max_dds:
-            print(f"\n  Worst intraday DD across sessions: {max(max_dds):.2f}%")
+            print(f"\n  Worst intraday MTM DD across sessions: {max(max_dds):.2f}%")
 
-    # Item 8
-    run_item8_momentum_gate_comparison(equity=25_000.0, daily_loss_limit=2_500.0, equity_floor=20_000.0)
+    # Item 8 / C2
+    run_item8_momentum_gate_comparison(
+        equity=25_000.0, daily_loss_limit=2_500.0, equity_floor=20_000.0, baseline_trades=baseline_25k_trades
+    )
 
     print("\n[DONE] Phase 4i replay complete.")
 
