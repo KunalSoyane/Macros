@@ -149,6 +149,21 @@ class TradeEntry(_StrictBase):
     order_timestamp: str | None = None
 
 
+def parse_upstox_trade_timestamp(raw: str) -> datetime:
+    """Parse Upstox trades-for-day timestamp ('03-Aug-2017 15:03:42' or 'YYYY-MM-DD HH:MM:SS'); assume IST if naive."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    s = raw.strip()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=ist)
+        except ValueError:
+            continue
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=ist)
+
+
 class TradesDayV2Response(_StrictBase):
     status: str
     data: list[TradeEntry]

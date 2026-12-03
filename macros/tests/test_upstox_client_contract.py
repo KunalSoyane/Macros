@@ -297,3 +297,31 @@ def test_b5_candles_v2_response_ignores_extra_and_fails_on_missing_required():
     renamed = {"status": "success", "data": {"bars": []}}
     with pytest.raises(ValidationError):
         CandlesV2Response.model_validate(renamed)
+
+
+def test_c10_parse_trades_for_day_dd_mon_yyyy_timestamp_assumes_ist():
+    """C10: Parse Upstox docs format '03-Aug-2017 15:03:42' (dd-Mon-yyyy, no tz -> assume IST)."""
+    from datetime import timedelta, timezone
+    from core.data.upstox_client import TradesDayV2Response, parse_upstox_trade_timestamp
+
+    payload = {
+        "status": "success",
+        "data": [{
+            "trade_id": "50091502",
+            "order_id": "221013001021539",
+            "trading_symbol": "GMRINFRA-EQ",
+            "transaction_type": "BUY",
+            "quantity": 1,
+            "average_price": 299.4,
+            "exchange_timestamp": "03-Aug-2017 15:03:42",
+            "order_timestamp": "23-Apr-2021 14:22:06",
+        }],
+    }
+    parsed = TradesDayV2Response.model_validate(payload)
+    ex_dt = parse_upstox_trade_timestamp(parsed.data[0].exchange_timestamp or "")
+    ord_dt = parse_upstox_trade_timestamp(parsed.data[0].order_timestamp or "")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    assert (ex_dt.year, ex_dt.month, ex_dt.day, ex_dt.hour, ex_dt.minute, ex_dt.second) == (2017, 8, 3, 15, 3, 42)
+    assert ex_dt.tzinfo == ist
+    assert (ord_dt.year, ord_dt.month, ord_dt.day, ord_dt.hour, ord_dt.minute, ord_dt.second) == (2021, 4, 23, 14, 22, 6)
+    assert ord_dt.tzinfo == ist
