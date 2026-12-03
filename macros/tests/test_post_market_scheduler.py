@@ -58,7 +58,9 @@ async def test_scheduler_run_and_stop_off_market():
         "core.learner.scheduler.datetime"
     ) as mock_dt, patch(
         "core.learner.scheduler.asyncio.sleep", new_callable=AsyncMock
-    ) as mock_sleep:
+    ) as mock_sleep, patch.object(
+        scheduler, "_verify_session_complete", new_callable=AsyncMock, return_value=True
+    ):
         mock_dt.now.return_value = fixed_now
 
         def side_effect(_duration):

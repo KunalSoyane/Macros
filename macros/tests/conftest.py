@@ -133,6 +133,44 @@ def require_redis() -> None:
         pytest.skip("Redis service unavailable in current environment")
 
 
+@pytest.fixture(autouse=True)
+def clean_test_db_and_redis() -> None:
+    """C7: Per-test hermetic cleanup of macros_test trade/state tables and Redis db 1 (never touches prod or candles)."""
+    if is_postgres_available():
+        try:
+            from core.data.db import get_database_url
+            url = get_database_url()
+            if url.rsplit("/", 1)[-1].split("?")[0] == "macros_test":
+                eng = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 1})
+                with eng.begin() as conn:
+                    tbls = [
+                        r[0]
+                        for r in conn.execute(
+                            text(
+                                "SELECT tablename FROM pg_tables "
+                                "WHERE schemaname='public' "
+                                "AND tablename NOT IN ('candles', 'instruments', 'alembic_version', 'audit_log', 'strategy_parameters')"
+                            )
+                        ).fetchall()
+                    ]
+                    if tbls:
+                        quoted = ", ".join(f'"{t}"' for t in tbls)
+                        conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+        except Exception:
+            pass
+    if is_redis_available():
+        try:
+            url = os.environ.get("REDIS_URL") or ""
+            if not url:
+                from config import settings
+                url = settings.REDIS_URL.get_secret_value() or ""
+            if url.rstrip("/").endswith("/1"):
+                r = redis.from_url(url, socket_timeout=1, socket_connect_timeout=1)
+                r.flushdb()
+        except Exception:
+            pass
+
+
 @pytest.fixture
 def client_authenticated():
     """Authenticated client for dashboard verification."""

@@ -247,6 +247,7 @@ async def test_session_finalized_gates_learner(db_session):
 
     orch = MagicMock()
     scheduler = PostMarketScheduler(orchestrator=orch)
+    scheduler._running = True
 
     # 1. Without marker, verify_session_complete times out
     with patch("core.learner.scheduler.get_db_session") as mock_db, \
