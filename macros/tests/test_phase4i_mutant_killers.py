@@ -220,6 +220,17 @@ class TestGuardMutantKillers:
         assert dec.verdict == "REJECTED"
         assert "Account margin constraint breached" in dec.reason
 
+    def test_k3_equity_floor_exact_boundary_triggers_freeze(self):
+        """K3: current_equity == equity_floor must trigger freeze (<= not <)."""
+        from risk_guard.killswitch import KillSwitchMonitor
+
+        mock_r = MagicMock()
+        mock_r.get.return_value = None
+        ks = KillSwitchMonitor(redis_client=mock_r, daily_loss_limit=1000.0, equity_floor=8000.0)
+        frozen, reason = ks.evaluate_state(current_equity=8000.0, current_daily_pnl=0.0)
+        assert frozen is True
+        assert "Equity floor" in reason or "8000" in reason
+
 
 # =============================================================================
 # POSITION MANAGER MUTANTS: M2, M3, M5, M7, M8, M9
@@ -228,29 +239,32 @@ class TestGuardMutantKillers:
 class TestPositionManagerMutantKillers:
     def test_m6_market_open_915(self):
         """M6: Equity market hours begin at 09:15, not 09:30."""
-        from unittest.mock import ANY, patch
-        from datetime import datetime, timezone
+        from types import SimpleNamespace
         from exec.position_manager import PositionManager, IST
-        mock_r = MagicMock()
-        pm = PositionManager(redis_client=mock_r, broker=MagicMock())
-        # Simulate Wednesday 09:20:00 AM IST
-        sim_time = datetime(2026, 11, 25, 9, 20, 0, tzinfo=IST)
-        with patch("exec.position_manager.datetime") as mock_dt:
-            mock_dt.now.return_value = sim_time
-            mock_dt.side_effect = lambda *args, **kw: datetime(*args, **kw)
-            with patch("exec.position_manager.get_db_session") as mock_db:
-                mock_session = MagicMock()
-                mock_db.return_value.__enter__.return_value = mock_session
-                mock_pos = MagicMock()
-                mock_pos.is_open = True
-                mock_pos.symbol = "INFY"
-                mock_pos.segment = "EQUITY"
-                mock_session.execute.return_value.scalars.return_value.all.return_value = [mock_pos]
-                # Market hours check should evaluate True at 09:20 if market_open is 09:15
-                market_open = sim_time.replace(hour=9, minute=15, second=0, microsecond=0)
-                market_close = sim_time.replace(hour=15, minute=30, second=0, microsecond=0)
-                is_equity_market_open = (sim_time.weekday() < 5) and (market_open <= sim_time <= market_close)
-                assert is_equity_market_open is True, "09:20 must be recognized as open market hours"
+
+        pm = PositionManager(redis_client=MagicMock(), broker=MagicMock())
+        sim_now = datetime(2026, 11, 25, 9, 20, 0, tzinfo=IST)
+
+        class FakeDt(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return sim_now if tz else sim_now.replace(tzinfo=None)
+
+        pos = SimpleNamespace(
+            id=9, symbol="INFY", product="MIS", segment="EQUITY", side="LONG",
+            qty=1, avg_entry_price=100.0, current_price=100.0, sl_price=95.0, tp_price=110.0,
+            leverage=5.0, liquidation_price=None, margin_used=20.0, strategy="momentum", opened_at=sim_now, created_at=sim_now, is_open=True,
+        )
+        with patch("exec.position_manager.datetime", FakeDt), \
+             patch("exec.position_manager.os.path.exists", return_value=False), \
+             patch("exec.position_manager.get_db_session") as mock_db, \
+             patch.object(pm, "get_market_data", return_value=(94.0, 95.0, 93.0, sim_now.timestamp(), False)), \
+             patch.object(pm, "execute_with_retry", return_value=(True, "ok", 94.0)) as mock_exec:
+            mock_sess = MagicMock()
+            mock_sess.scalars.return_value.all.return_value = [pos]
+            mock_db.return_value.__enter__.return_value = mock_sess
+            pm.scan_open_positions()
+        assert mock_exec.call_count == 1, "09:20 IST must execute equity SL exit (market opens 09:15, not 09:30)"
 
     def test_m9_heartbeat_ttl_300(self):
         """M9: Heartbeat written to Redis must use ex=300 (not ex=1)."""
@@ -373,12 +387,15 @@ class TestPositionManagerMutantKillers:
         assert "is_open = true" in captured_stmts[0].lower()
 
     def test_m8_shutdown_flag_halts_scan(self):
-        """M8: When shutdown.flag exists, scan_open_positions must abort before DB query."""
+        """M8: When shutdown.flag exists, both execute_with_retry and scan_open_positions must abort."""
         from exec.position_manager import PositionManager
 
         pm = PositionManager(redis_client=MagicMock(), broker=MagicMock())
         with patch("exec.position_manager.os.path.exists", return_value=True), \
              patch("exec.position_manager.get_db_session") as mock_db:
+            ok, msg, _ = pm.execute_with_retry(1, "INFY", "LONG", 1, 100.0, "SL")
+            assert ok is False
+            assert "Shutdown flag" in msg
             pm.scan_open_positions()
         mock_db.assert_not_called()
 
