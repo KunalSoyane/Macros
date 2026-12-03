@@ -113,7 +113,7 @@ MUTANTS: list[dict] = [
         "desc": "Equity floor threshold <= changed to < (misses exact floor)",
         "old": "if current_equity <= self.equity_floor:",
         "new": "if current_equity < self.equity_floor:",
-        "tests": ["tests/test_phase0_safety.py", "tests/test_phase4_audit_invariants.py"],
+        "tests": ["tests/test_phase4i_mutant_killers.py", "tests/test_phase0_safety.py", "tests/test_phase4_audit_invariants.py"],
     },
     {
         "id": "K4",
