@@ -284,6 +284,11 @@ def run_is_variant(sess_data: dict[str, Any], cfg_v: dict[str, Any]) -> dict[str
                     prop = strat.generate(sym, snap, reg)
                     if prop is None:
                         continue
+                    if strat.name == "mean_reversion" and cfg_v.get("mr_trend_aligned", False):
+                        if reg.regime_label == "BULLISH_TREND" and prop.side != "BUY":
+                            continue
+                        if reg.regime_label == "BEARISH_TREND" and prop.side != "SELL":
+                            continue
                     if strat.name == "momentum":
                         if min_adx_mom > 0 and (snap.adx_14 is None or snap.adx_14 < min_adx_mom):
                             continue
@@ -397,6 +402,17 @@ def main() -> None:
         pre_oos = [precompute_session_fast(d, oos_c) for d in oos_dates]
         mr_mod._ALLOWED_REGIMES = frozenset({"CHOPPY_RANGE", "LOW_VOL"})
         cfg_v = {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_vwap": False, "use_squeeze": False, "use_donchian": False, "mr_adx_max": 25.0, "mr_z_thresh": 1.5, "mr_rsi_low": 20.0, "mr_rsi_high": 80.0}
+        if "--oos-variant" in sys.argv:
+            v_name = sys.argv[sys.argv.index("--oos-variant") + 1]
+            if v_name == "MR_CHOP_Z12_R25":
+                cfg_v.update({"mr_adx_max": 25.0, "mr_z_thresh": 1.2, "mr_rsi_low": 25.0, "mr_rsi_high": 75.0})
+            elif v_name == "MR_CHOP_Z10_R30":
+                cfg_v.update({"mr_adx_max": 28.0, "mr_z_thresh": 1.0, "mr_rsi_low": 30.0, "mr_rsi_high": 70.0})
+            elif v_name == "MR_ALL_TREND_ALIGNED":
+                mr_mod._ALLOWED_REGIMES = frozenset({"CHOPPY_RANGE", "LOW_VOL", "BULLISH_TREND", "BEARISH_TREND"})
+                cfg_v.update({"mr_adx_max": 30.0, "mr_z_thresh": 1.5, "mr_rsi_low": 20.0, "mr_rsi_high": 80.0, "mr_trend_aligned": True})
+            elif v_name == "VWAP_FLOOR60":
+                cfg_v = {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_mean_rev": False, "use_vwap": True, "use_squeeze": False, "use_donchian": False, "daily_atr_min_pct": 1.0, "adx_min": 25.0, "max_entry_hm": "13:30"}
         trades, mdd = [], 0.0
         for sd in pre_oos:
             res = run_is_variant(sd, cfg_v)
@@ -458,6 +474,34 @@ def main() -> None:
                 flush=True,
             )
         print(f"\nCompleted MR sweep in {time.time() - t0:.1f}s", flush=True)
+        return
+
+    if "--edge-sweep" in sys.argv:
+        import core.strategies.mean_reversion as mr_mod
+        edge_sweeps = [
+            ("MR_CHOP_Z15_R20", {"CHOPPY_RANGE", "LOW_VOL"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_vwap": False, "use_squeeze": False, "use_donchian": False, "mr_adx_max": 25.0, "mr_z_thresh": 1.5, "mr_rsi_low": 20.0, "mr_rsi_high": 80.0}),
+            ("MR_CHOP_Z12_R25", {"CHOPPY_RANGE", "LOW_VOL"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_vwap": False, "use_squeeze": False, "use_donchian": False, "mr_adx_max": 25.0, "mr_z_thresh": 1.2, "mr_rsi_low": 25.0, "mr_rsi_high": 75.0}),
+            ("MR_CHOP_Z10_R30", {"CHOPPY_RANGE", "LOW_VOL"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_vwap": False, "use_squeeze": False, "use_donchian": False, "mr_adx_max": 28.0, "mr_z_thresh": 1.0, "mr_rsi_low": 30.0, "mr_rsi_high": 70.0}),
+            ("MR_ALL_TREND_ALIGNED", {"CHOPPY_RANGE", "LOW_VOL", "BULLISH_TREND", "BEARISH_TREND"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_vwap": False, "use_squeeze": False, "use_donchian": False, "mr_adx_max": 30.0, "mr_z_thresh": 1.5, "mr_rsi_low": 20.0, "mr_rsi_high": 80.0, "mr_trend_aligned": True}),
+            ("VWAP_FLOOR60_1330", {"CHOPPY_RANGE", "LOW_VOL"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_mean_rev": False, "use_vwap": True, "use_squeeze": False, "use_donchian": False, "daily_atr_min_pct": 1.0, "adx_min": 25.0, "max_entry_hm": "13:30"}),
+            ("DONCH_FLOOR60_1330", {"CHOPPY_RANGE", "LOW_VOL"}, {"stop_variant": "floor_0.60pct", "use_momentum": False, "use_mean_rev": False, "use_vwap": False, "use_squeeze": False, "use_donchian": True, "daily_atr_min_pct": 1.0, "adx_min": 25.0, "max_entry_hm": "13:30"}),
+        ]
+        print("\n=== PHASE 1c: IS EDGE & FREQUENCY SWEEP (84 SESSIONS, 25k PROFILE) ===", flush=True)
+        for name, regs, cfg_v in edge_sweeps:
+            mr_mod._ALLOWED_REGIMES = frozenset(regs)
+            trades, mdd = [], 0.0
+            for sd in precomputed_is:
+                r = run_is_variant(sd, cfg_v)
+                trades.extend(r["trades"])
+                mdd = max(mdd, r["max_dd_mtm"])
+            s = summarize_oos(trades, mdd)
+            print(
+                f"  {name:<22} | N={s['N']:3d} | WR={s['WR']:5.1f}% | Exp={s['exp_R']:+.3f}R | "
+                f"95%CI=[{s['ci'][0]:+.3f}R, {s['ci'][1]:+.3f}R] | PF={s['PF']:5.2f} | "
+                f"fee_R={s['fee_R']:.3f}R | Net={s['net']:+9.2f} | maxDD={s['max_dd']:5.2f}%",
+                flush=True,
+            )
+        print(f"\nCompleted edge sweep in {time.time() - t0:.1f}s", flush=True)
         return
 
     variants = {

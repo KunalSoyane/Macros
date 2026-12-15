@@ -486,9 +486,9 @@ services:
       TEST_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       RISK_SIGNING_KEY: ${RISK_SIGNING_KEY}
-      START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
-      DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
-      EQUITY_FLOOR_INR: ${EQUITY_FLOOR_INR:-8000.0}
+      START_CAPITAL_INR: "10000.0"
+      DAILY_LOSS_LIMIT_INR: "1000.0"
+      EQUITY_FLOOR_INR: "8000.0"
     volumes:
       - ./tests:/app/tests:ro
       - ./scripts:/app/scripts:ro

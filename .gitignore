@@ -15,4 +15,6 @@ venv/
 *.log
 
 brain/
+/docs/
+graphify/
 graphify-out/
