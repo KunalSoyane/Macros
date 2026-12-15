@@ -10,6 +10,7 @@ Security boundary (STRIDE T-03):
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 from typing import Any
 
@@ -17,13 +18,27 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from risk_guard.guard import RiskGuard
 from utils.logging_filter import configure_logging_redaction
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Macros Risk Guard", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    configure_logging_redaction(service_name="risk-guard")
+    validate_required_startup_env()
+    logger.info("risk-guard starting")
+    logger.info("config: %s", log_startup_config())
+    _ = settings.RISK_SIGNING_KEY.get_secret_value()
+    logger.info("signing key loaded (value redacted)")
+    logger.info("risk-guard service initialized on port 8000")
+    get_guard()
+    yield
+
+
+app = FastAPI(title="Macros Risk Guard", docs_url=None, redoc_url=None, lifespan=lifespan)
 _guard: RiskGuard | None = None
 
 
@@ -44,15 +59,7 @@ class ProposalRequest(BaseModel):
     open_positions_used_margin: float = 0.0
 
 
-@app.on_event("startup")
-def startup() -> None:
-    configure_logging_redaction(service_name="risk-guard")
-    logger.info('"risk-guard starting"')
-    logger.info('"config: %s"', log_startup_config())
-    _ = settings.RISK_SIGNING_KEY.get_secret_value()
-    logger.info('"signing key loaded (value redacted)"')
-    logger.info('"risk-guard service initialized on port 8000"')
-    get_guard()
+
 
 
 @app.get("/health")

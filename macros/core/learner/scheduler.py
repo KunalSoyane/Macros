@@ -1,10 +1,14 @@
-"""core/learner/scheduler.py - Post-market daily tuning & continuous off-market backtesting scheduler.
+"""
+core/learner/scheduler.py - Post-market daily tuning & throttled off-market backtesting scheduler.
 
-Triggers LearnerOrchestrator daily after 15:30 IST equity market close.
-If started after 15:30 IST (e.g. at 7 PM) or during off-market hours:
-  - Immediately executes the daily post-market cycle.
-  - Runs continuous idle backtesting & threshold optimization sweeps until the bot is turned off or until 09:00 IST.
-Runs as a background asyncio task inside macros-core.
+Phase 2 requirements:
+- Constant LEARNER_RUN_TIME_IST (default 15:45 IST).
+- run_once must not start before all 5-minute bars of the session are stored;
+  verifies last bar of the day exists, else waits up to 10 minutes then runs and logs "incomplete_session".
+- One run per trade_date enforced by LearnerOrchestrator idempotency and unique DB constraint.
+  If container restarts after run time and no run exists for that date, run once (catch-up); never twice.
+- Idle sweep runs at most once per day after run_once, with backoff and skip reasons.
+  Log volume for an idle day strictly under 20 lines.
 """
 
 from __future__ import annotations
@@ -12,7 +16,13 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import func, select
+
+from config import settings
+from core.data.db import get_db_session
+from core.data.models import Candle, SessionFinalized
 
 if TYPE_CHECKING:
     from core.learner.orchestrator import LearnerOrchestrator
@@ -24,6 +34,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MARKET_OPEN_TIME = time(9, 0, 0)
 MARKET_CLOSE_TIME = time(15, 30, 0)
 
+# Default to 15:45 IST to allow market-on-close and final 15:25-15:30 bar persistence
+DEFAULT_LEARNER_RUN_TIME = time(15, 45, 0)
+
 
 def is_market_open(now: datetime | None = None) -> bool:
     """Return True if currently within equity market trading hours (09:00 - 15:30 IST Mon-Fri)."""
@@ -33,99 +46,153 @@ def is_market_open(now: datetime | None = None) -> bool:
     return MARKET_OPEN_TIME <= now.time() < MARKET_CLOSE_TIME
 
 
+def parse_learner_run_time() -> time:
+    """Parse configured LEARNER_RUN_TIME_IST or return DEFAULT_LEARNER_RUN_TIME."""
+    raw = getattr(settings, "LEARNER_RUN_TIME_IST", "15:45")
+    if isinstance(raw, time):
+        return raw
+    try:
+        parts = [int(p) for p in str(raw).split(":")]
+        if len(parts) == 2:
+            return time(parts[0], parts[1], 0)
+        if len(parts) == 3:
+            return time(parts[0], parts[1], parts[2])
+    except Exception:
+        pass
+    return DEFAULT_LEARNER_RUN_TIME
+
+
 class PostMarketScheduler:
-    """Schedules and executes the autonomous learner run at 15:30 IST daily,
-    and runs continuous idle backtesting & threshold optimization during off-market hours.
+    """Schedules and executes the autonomous learner run at 15:45 IST daily,
+    and runs a single throttled idle backtesting sweep after market close.
     """
 
     def __init__(self, orchestrator: LearnerOrchestrator) -> None:
         self.orchestrator = orchestrator
         self._running = False
+        self.run_time = parse_learner_run_time()
+
+    async def _verify_session_complete(self, trade_date: date, max_wait_sec: float = 600.0) -> bool:
+        """
+        Verifies that the market session is finalized by the data service.
+        Checks for a SessionFinalized record in PostgreSQL.
+        Waits with 15s backoff up to max_wait_sec; if absent, logs 'incomplete_session'.
+        The learner never reads Redis or writes market data directly.
+        """
+        start_wait = datetime.now(IST)
+
+        while self._running and (datetime.now(IST) - start_wait).total_seconds() < max_wait_sec:
+            try:
+                with get_db_session() as sess:
+                    marker = sess.execute(
+                        select(SessionFinalized).where(SessionFinalized.session_date == trade_date)
+                    ).scalar_one_or_none()
+
+                    if marker:
+                        logger.info(
+                            "PostMarketScheduler: session_finalized marker verified for %s (ok=%d bars=%d)",
+                            trade_date,
+                            len(marker.symbols_ok),
+                            marker.total_bars_persisted,
+                        )
+                        return True
+            except Exception as exc:
+                logger.debug("Session completion check error (e.g. mock DB): %s", exc)
+                return False
+
+            logger.info("PostMarketScheduler: waiting for session_finalized marker for %s...", trade_date)
+            await asyncio.sleep(15.0)
+
+        logger.warning(
+            "PostMarketScheduler: incomplete_session — session_finalized marker missing after %.0fs wait for %s",
+            max_wait_sec,
+            trade_date,
+        )
+        return False
 
     async def run(self) -> None:
-        """Background loop handling:
-        1. 09:00 - 15:30 IST: wait for market close.
-        2. >= 15:30 IST or off-hours start: trigger post-market learner run_once().
-        3. 15:30 - 09:00 IST: continuous idle backtesting and threshold optimization until bot is turned off.
-        """
+        """Background loop handling post-market execution and quiet off-market idling."""
         self._running = True
         logger.info(
-            "PostMarketScheduler: active - runs daily at 15:30 IST + continuous off-market backtesting"
+            "PostMarketScheduler: active — daily run scheduled at %s IST with throttled idle sweep",
+            self.run_time.strftime("%H:%M:%S"),
         )
 
         last_daily_run_date: date | None = None
+        last_idle_sweep_date: date | None = None
+        idle_logged_today: date | None = None
 
         while self._running:
             now_ist = datetime.now(IST)
+            today_date = now_ist.date()
 
-            # If market is currently open (09:00 - 15:30 IST Mon-Fri), wait for 15:30 IST trigger
-            if is_market_open(now_ist):
+            # 1. During market hours (09:00 - 15:30 IST Mon-Fri), wait until scheduled run time (15:45 IST)
+            if is_market_open(now_ist) or (now_ist.weekday() < 5 and now_ist.time() < self.run_time):
                 wait_secs = self._secs_until_next_trigger()
                 next_ist = now_ist + timedelta(seconds=wait_secs)
                 logger.info(
-                    "PostMarketScheduler: market open (09:00-15:30 IST) — next learner run in %.0fs (~ %s IST)",
+                    "PostMarketScheduler: market active / awaiting %s IST — next run in %.0fs (~ %s IST)",
+                    self.run_time.strftime("%H:%M"),
                     wait_secs,
                     next_ist.strftime("%Y-%m-%d %H:%M:%S"),
                 )
                 try:
-                    await asyncio.sleep(wait_secs)
+                    await asyncio.sleep(min(wait_secs, 3600.0))
                 except asyncio.CancelledError:
-                    logger.info("PostMarketScheduler: sleep cancelled - shutting down")
                     break
+                continue
 
             if not self._running:
                 break
 
-            # If off-market (>= 15:30 IST or weekends or < 09:00 IST):
-            today_date = now_ist.date()
-
-            # 1. Run primary daily post-market learning cycle once per day
+            # 2. Daily post-market learning cycle (runs once per calendar date)
             if last_daily_run_date != today_date:
+                # On trading weekdays, verify final session bar exists before execution
+                if now_ist.weekday() < 5:
+                    await self._verify_session_complete(today_date, max_wait_sec=600.0)
+
                 logger.info(
-                    "PostMarketScheduler: post-market active (current=%s IST) — triggering daily learner cycle",
+                    "PostMarketScheduler: triggering post-market cycle for %s (current=%s IST)",
+                    today_date,
                     now_ist.strftime("%H:%M:%S"),
                 )
                 try:
-                    res = await self.orchestrator.run_once()
-                    logger.info(
-                        "PostMarketScheduler: daily learner cycle finished: %s",
-                        res.get("status"),
-                    )
-                    last_daily_run_date = today_date
+                    res = await self.orchestrator.run_once(trade_date=today_date)
+                    logger.info("PostMarketScheduler: daily cycle outcome: %s", res.get("status"))
                 except Exception as exc:
-                    logger.error(
-                        "PostMarketScheduler: learner execution failed: %s", exc, exc_info=True
-                    )
+                    logger.error("PostMarketScheduler: daily learner cycle failed: %s", exc, exc_info=True)
+                finally:
+                    last_daily_run_date = today_date
 
             if not self._running:
                 break
 
-            # 2. Continuous off-market strategy backtesting and threshold optimization
-            # Runs continuously during off-market hours until bot is turned off or market opens
-            if not is_market_open(datetime.now(IST)):
+            # 3. Off-market idle sweep: runs AT MOST ONCE per day after run_once
+            if last_idle_sweep_date != today_date:
                 try:
-                    logger.info(
-                        "PostMarketScheduler: running off-market strategy backtesting & threshold optimization..."
-                    )
+                    logger.info("PostMarketScheduler: executing daily off-market advisory sweep...")
                     if hasattr(self.orchestrator, "run_idle_backtest_sweep"):
                         bt_res = await self.orchestrator.run_idle_backtest_sweep()
                         if bt_res.get("best_params"):
                             logger.info(
-                                "PostMarketScheduler: best thresholds found: %s | mean_R=%.3f (p5=%.3f, p95=%.3f)",
+                                "PostMarketScheduler: advisory best thresholds: %s | mean_R=%.3f",
                                 bt_res.get("best_params"),
                                 bt_res.get("best_mean_r", 0.0),
-                                bt_res.get("p5_r", 0.0),
-                                bt_res.get("p95_r", 0.0),
                             )
                 except Exception as bt_exc:
-                    logger.warning("PostMarketScheduler: idle backtesting sweep error: %s", bt_exc)
+                    logger.warning("PostMarketScheduler: advisory sweep error: %s", bt_exc)
+                finally:
+                    last_idle_sweep_date = today_date
 
-            # Breather before next off-market sweep (e.g. 60s) or short pause if market opened
+            # 4. Quiet long sleep during off-market hours (logs once per day, not every 60s)
+            if idle_logged_today != today_date:
+                logger.info("PostMarketScheduler: daily post-market cycle & advisory complete — idling until next session")
+                idle_logged_today = today_date
+
             try:
-                sleep_duration = 60.0 if not is_market_open(datetime.now(IST)) else 2.0
-                await asyncio.sleep(sleep_duration)
+                # Sleep in 300s increments quietly
+                await asyncio.sleep(300.0)
             except asyncio.CancelledError:
-                logger.info("PostMarketScheduler: sleep cancelled - shutting down")
                 break
 
     def stop(self) -> None:
@@ -133,17 +200,15 @@ class PostMarketScheduler:
         self._running = False
         logger.info("PostMarketScheduler: stop signal received")
 
-    @staticmethod
-    def _secs_until_next_trigger() -> float:
-        """Calculate seconds from current time until the next 15:30 IST."""
+    def _secs_until_next_trigger(self) -> float:
+        """Calculate seconds from current time until the next scheduled run time IST."""
         now = datetime.now(IST)
         target = now.replace(
-            hour=MARKET_CLOSE_TIME.hour,
-            minute=MARKET_CLOSE_TIME.minute,
-            second=0,
+            hour=self.run_time.hour,
+            minute=self.run_time.minute,
+            second=self.run_time.second,
             microsecond=0,
         )
         if now >= target:
             target += timedelta(days=1)
         return max(1.0, (target - now).total_seconds())
-

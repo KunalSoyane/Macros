@@ -1,8 +1,10 @@
 """Unit tests for LearnerOrchestrator in core.learner.orchestrator."""
 
+import datetime
 from unittest.mock import MagicMock, patch
 import pytest
 
+from core.data.models import Candle
 from core.learner.orchestrator import LearnerOrchestrator
 
 
@@ -10,10 +12,20 @@ from core.learner.orchestrator import LearnerOrchestrator
 async def test_orchestrator_cooldown_blocks_run():
     orchestrator = LearnerOrchestrator()
 
-    with patch.object(orchestrator, "_in_cooldown", return_value=True):
-        with patch.object(orchestrator, "_write_run_row"):
-            res = await orchestrator.run_once()
-            assert res["status"] == "SKIPPED"
+    with (
+        patch.object(orchestrator, "_in_cooldown", return_value=True),
+        patch.object(orchestrator, "_write_run_row"),
+        patch("core.learner.orchestrator.get_db_session") as mock_db,
+    ):
+        mock_sess = MagicMock()
+        mock_sess.execute.return_value.scalar.return_value = 10
+        mock_sess.execute.return_value.scalar_one_or_none.return_value = None
+        mock_db.return_value.__enter__.return_value = mock_sess
+
+        # Pass a known trading weekday (Friday Nov 20 2026) to bypass weekend skip
+        from datetime import date as _date
+        res = await orchestrator.run_once(trade_date=_date(2026, 11, 20))
+        assert res["status"] == "SKIPPED"
 
 
 @pytest.mark.anyio
@@ -30,9 +42,13 @@ async def test_orchestrator_normal_cycle_unchanged():
         patch("core.learner.orchestrator.get_db_session") as mock_db,
     ):
         mock_sess = MagicMock()
+        mock_sess.execute.return_value.scalar.return_value = 10
+        mock_sess.execute.return_value.scalar_one_or_none.return_value = None
         mock_db.return_value.__enter__.return_value = mock_sess
 
-        res = await orchestrator.run_once()
+        # Pass a known trading weekday (Friday Nov 20 2026) to bypass weekend skip
+        from datetime import date as _date
+        res = await orchestrator.run_once(trade_date=_date(2026, 11, 20))
         assert res["status"] in ("UNCHANGED", "APPLIED")
         assert res["rollback_triggered"] is False
 
@@ -41,14 +57,27 @@ async def test_orchestrator_normal_cycle_unchanged():
 async def test_orchestrator_idle_backtest_sweep():
     orchestrator = LearnerOrchestrator()
 
+    mock_candles = [
+        Candle(
+            instrument_id=1,
+            ts=datetime.datetime.now(datetime.timezone.utc),
+            open=4500.0 + i,
+            high=4510.0 + i,
+            low=4490.0 + i,
+            close=4505.0 + i,
+            volume=1000.0,
+            interval="5m",
+            source="upstox_hist",
+        )
+        for i in range(60)
+    ]
+
     with patch("core.learner.orchestrator.get_db_session") as mock_db:
         mock_sess = MagicMock()
         mock_db.return_value.__enter__.return_value = mock_sess
-        # Mock empty candles from DB so it uses generated fallback
-        mock_sess.execute.return_value.scalars.return_value.all.return_value = []
+        mock_sess.execute.return_value.scalars.return_value.all.return_value = mock_candles
 
         res = await orchestrator.run_idle_backtest_sweep()
         assert "best_params" in res
         assert "best_mean_r" in res
         assert res["evaluated_candidates"] > 0
-

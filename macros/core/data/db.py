@@ -25,9 +25,13 @@ _default_sessionmaker: sessionmaker[Session] | None = None
 
 def get_database_url() -> str:
     """Return the primary database connection URL from settings."""
-    url = settings.DATABASE_URL.get_secret_value()
+    url = settings.DATABASE_URL.get_secret_value() if settings.DATABASE_URL else ""
     if not url:
-        return "postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros"
+        url = "postgresql+psycopg://macros:macros_dev_pw_2026@postgres:5432/macros"
+    # When running on host outside Docker, map @postgres: to @localhost:
+    import os
+    if not os.path.exists("/.dockerenv") and "@postgres:" in url:
+        url = url.replace("@postgres:", "@localhost:")
     return url
 
 
@@ -75,3 +79,29 @@ def create_all_tables(engine: Engine | None = None) -> None:
     eng = engine or get_engine()
     Base.metadata.create_all(bind=eng)
     logger.info("All metadata tables verified/created.")
+    # Idempotent migrations — ADD COLUMN IF NOT EXISTS is a no-op on existing columns.
+    _run_migrations(eng)
+
+
+def _run_migrations(eng: Engine) -> None:
+    """Apply incremental schema migrations that cannot be expressed in SQLAlchemy declarative models."""
+    from sqlalchemy import text as _text
+
+    migrations = [
+        # Phase 10 Kronos: persist ML signal alongside LLM enrichment
+        """
+        ALTER TABLE proposal_enrichments
+            ADD COLUMN IF NOT EXISTS kronos_signal JSONB;
+        """,
+        # Phase 4b: real opened_at timestamp for Position model
+        """
+        ALTER TABLE positions
+            ADD COLUMN IF NOT EXISTS opened_at TIMESTAMP WITH TIME ZONE DEFAULT now();
+        """,
+    ]
+    with eng.begin() as conn:
+        for stmt in migrations:
+            try:
+                conn.execute(_text(stmt.strip()))
+            except Exception as mig_err:
+                logger.warning("Migration step skipped (may already exist): %s", mig_err)

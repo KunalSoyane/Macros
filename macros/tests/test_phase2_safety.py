@@ -147,13 +147,13 @@ class TestUpstoxFeeModel:
             segment="EQUITY",
         )
 
-        assert fee.brokerage == pytest.approx(10.00, abs=0.01)
+        assert fee.brokerage == pytest.approx(6.00, abs=0.01)
         assert fee.stt == pytest.approx(1.25, abs=0.01)
-        assert fee.exchange_charges == pytest.approx(0.345, abs=0.01)
+        assert fee.exchange_charges == pytest.approx(0.307, abs=0.01)
         assert fee.sebi_charges == pytest.approx(0.01, abs=0.01)
-        assert fee.gst == pytest.approx(1.864, abs=0.01)
+        assert fee.gst == pytest.approx(1.137, abs=0.01)
         assert fee.stamp_duty == pytest.approx(0.15, abs=0.01)
-        assert fee.total_fee == pytest.approx(13.62, abs=0.02)
+        assert fee.total_fee == pytest.approx(8.85, abs=0.02)
 
 
 from tests.conftest import is_postgres_available, is_redis_available
@@ -248,6 +248,7 @@ class TestShrinkBeforeBlock:
             max_risk_amount=20.0,
             available_capital=1000.0,
             lot_size=1,
+            slippage_pct=0.0,  # pin to zero; env COINDCX_SLIPPAGE_PCT must not leak into equity test
         )
         assert verdict == "SHRUNK"
         assert qty == 4
@@ -276,12 +277,16 @@ class TestCoreCannotAccessSigningKey:
     """Security Gate 2: macros-core container does not hold RISK_SIGNING_KEY."""
 
     def test_core_env_variable_absent_in_container(self) -> None:
-        """Query running macros-core container environment to ensure RISK_SIGNING_KEY is omitted."""
+        """Query running macros-core container environment to ensure RISK_SIGNING_KEY is omitted and strategy flags are present."""
         try:
             cmd = ["docker", "exec", "macros-macros-core-1", "env"]
             output = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
             assert "RISK_SIGNING_KEY" not in output, (
                 "CRITICAL SECURITY VIOLATION: RISK_SIGNING_KEY leaked into macros-core container environment!"
             )
+            # Item 2: Confirm core gets MACROS_ENV=paper and strategy flags
+            assert "MACROS_ENV=paper" in output, "MACROS_ENV=paper not set in macros-core"
+            assert "STRATEGY_ORB_ENABLED=false" in output, "STRATEGY_ORB_ENABLED=false missing in macros-core env"
+            assert "STRATEGY_MEAN_REVERSION_ENABLED=true" in output, "STRATEGY_MEAN_REVERSION_ENABLED=true missing in macros-core env"
         except (subprocess.CalledProcessError, FileNotFoundError):
             pytest.skip("Docker container macros-macros-core-1 not accessible for direct env inspection.")

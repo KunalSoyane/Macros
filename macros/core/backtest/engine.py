@@ -68,6 +68,7 @@ class BacktestEngine:
           - 'timestamp' or 'ts' or 'time': datetime object (aware or naive)
           - 'open', 'high', 'low', 'close', 'volume': float
         """
+        self.regime_classifier = RegimeClassifier()
         if len(candles) < self.warmup_period:
             logger.warning(
                 "Insufficient candles for backtest (%d < %d)", len(candles), self.warmup_period

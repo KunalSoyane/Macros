@@ -1,0 +1,10 @@
+scripts/
+tests/
+.git
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+docs/
+.env*

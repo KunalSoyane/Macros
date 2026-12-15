@@ -111,3 +111,49 @@ def test_configure_logging_redaction_sets_levels_and_filter() -> None:
     log_contents = log_stream.getvalue()
     assert "sensitive_token_here" not in log_contents
     assert "https://discord.com/api/webhooks/123/***REDACTED***" in log_contents
+
+
+def test_json_formatter_produces_valid_json_with_escaping() -> None:
+    import json
+    log_stream = io.StringIO()
+    configure_logging_redaction(stream=log_stream, service_name="risk-guard")
+
+    test_logger = logging.getLogger("test_json_logger")
+    # Message with inner quotes like uvicorn access log: 127.0.0.1:45018 - "GET /health HTTP/1.1" 200
+    test_logger.info('127.0.0.1:45018 - "GET /health HTTP/1.1" 200')
+    test_logger.info("Regime classified: label=BULLISH_TREND vol=LOW_VOL trend=TRENDING_UP atr_pct=0.27")
+
+    lines = [line.strip() for line in log_stream.getvalue().strip().split("\n") if line.strip()]
+    assert len(lines) >= 2
+
+    # Verify every line parses cleanly with json.loads
+    record1 = json.loads(lines[-2])
+    assert record1["svc"] == "risk-guard"
+    assert record1["lvl"] == "INFO"
+    assert record1["msg"] == '127.0.0.1:45018 - "GET /health HTTP/1.1" 200'
+
+    record2 = json.loads(lines[-1])
+    assert record2["svc"] == "risk-guard"
+    assert record2["msg"] == "Regime classified: label=BULLISH_TREND vol=LOW_VOL trend=TRENDING_UP atr_pct=0.27"
+
+
+def test_json_formatter_includes_symbol_field_when_present() -> None:
+    import json
+    log_stream = io.StringIO()
+    configure_logging_redaction(stream=log_stream, service_name="core")
+
+    test_logger = logging.getLogger("test_symbol_logger")
+    test_logger.info(
+        "Regime classified: symbol=RELIANCE label=BULLISH_TREND",
+        extra={"symbol": "RELIANCE"},
+    )
+
+    lines = [line.strip() for line in log_stream.getvalue().strip().split("\n") if line.strip()]
+    record = json.loads(lines[-1])
+    assert record["symbol"] == "RELIANCE"
+    assert record["svc"] == "core"
+
+
+def test_sniper_logger_no_double_emission_and_propagate_false() -> None:
+    from exec.position_manager import log as sniper_log
+    assert sniper_log.propagate is False, "KronosSniper must have propagate=False to prevent double logging"

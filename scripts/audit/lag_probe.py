@@ -123,13 +123,14 @@ def fetch_broker_ltp(symbol: str) -> dict[str, Any]:
     Attempt to fetch real-time LTP quote via /v2/market-quote/ltp.
     Requires active access token. If unauthenticated, reports UNVERIFIED.
     """
+    redis_pw = os.getenv("REDIS_PASSWORD", "")
     inst_key = INSTRUMENT_KEYS.get(symbol)
     token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     if not token:
         # Check Redis inside container
         try:
             res = subprocess.run(
-                ["docker", "exec", "macros-redis-1", "redis-cli", "-a", "REDACTED_REDIS_PW", "GET", "upstox:access_token"],
+                ["docker", "exec", "-e", f"REDISCLI_AUTH={redis_pw}", "macros-redis-1", "redis-cli", "GET", "upstox:access_token"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,
@@ -171,8 +172,9 @@ def get_sniper_cached_price(symbol: str) -> tuple[float | None, float | None, st
     Reads from Redis key candles:5m:{symbol}.
     """
     try:
+        redis_pw = os.getenv("REDIS_PASSWORD", "")
         res = subprocess.run(
-            ["docker", "exec", "macros-redis-1", "redis-cli", "-a", "REDACTED_REDIS_PW", "GET", f"candles:5m:{symbol}"],
+            ["docker", "exec", "-e", f"REDISCLI_AUTH={redis_pw}", "macros-redis-1", "redis-cli", "GET", f"candles:5m:{symbol}"],
             capture_output=True,
             text=True,
             timeout=3.0,

@@ -45,12 +45,25 @@ class CandleData:
 class CandleValidator:
     """Validates individual candles and time series streams."""
 
-    def __init__(self, max_single_candle_pct_change: float = 0.20) -> None:
+    def __init__(
+        self,
+        max_single_candle_pct_change: float = 0.20,
+        max_daily_candle_pct_change: float | None = None,
+    ) -> None:
         """
-        :param max_single_candle_pct_change: Maximum allowed absolute price move within one candle
-               (default 20% limit for standard equity circuit filters).
+        :param max_single_candle_pct_change: Maximum allowed absolute price move within one intraday candle
+               (default 20% limit).
+        :param max_daily_candle_pct_change: Configurable limit for daily bars when volume > 0
+               (defaults to settings.MAX_DAILY_CANDLE_PCT_CHANGE, 0.25).
         """
         self.max_single_candle_pct_change = max_single_candle_pct_change
+        if max_daily_candle_pct_change is not None:
+            self.max_daily_candle_pct_change = max_daily_candle_pct_change
+        else:
+            from config import settings
+            self.max_daily_candle_pct_change = float(
+                getattr(settings, "MAX_DAILY_CANDLE_PCT_CHANGE", 0.25)
+            )
 
     def validate_single(self, candle: CandleData) -> None:
         """
@@ -95,7 +108,16 @@ class CandleValidator:
 
         # 4. Intra-candle extreme outlier spike filter
         intrabar_range = (candle.high - candle.low) / candle.open
-        if intrabar_range > self.max_single_candle_pct_change:
+        is_daily = candle.interval.lower() in ("day", "1d", "daily")
+        if is_daily:
+            limit = self.max_daily_candle_pct_change
+            if intrabar_range > limit or (
+                intrabar_range > self.max_single_candle_pct_change and candle.volume <= 0
+            ):
+                raise CandleValidationError(
+                    f"Daily candle range ({intrabar_range:.2%}) exceeds spike limit ({limit:.2%}) or has zero volume"
+                )
+        elif intrabar_range > self.max_single_candle_pct_change:
             raise CandleValidationError(
                 f"Candle range ({intrabar_range:.2%}) exceeds spike limit ({self.max_single_candle_pct_change:.2%})"
             )

@@ -1,17 +1,53 @@
 """
 core/learner/rollback.py — Parameter snapshot manager and automated degradation rollback.
 
-Monitors post-tuning performance over a validation window and rolls back parameters
-if degradation is detected (win rate drop > 15%, Sharpe drop > 20%, or drawdown increase).
+Phase 3.4 specification:
+- Gate 1: delta_R = mean_R_net_after - baseline_mean_R_net_before < -ROLLBACK_ABS_TOLERANCE_R (-0.35R)
+- Gate 2: The ONE-SIDED UPPER 95% bound of delta_R is below 0:
+  UCB_95 = delta_R + t_crit * SE_day < 0
+  SE comes from a DAY-LEVEL block estimate (effective n = number of trading days with trades).
+  t_crit uses scipy.stats.t.ppf(0.95, df=n_days - 1).
+  Requires minimum ROLLBACK_MIN_DAYS (5) trading days and 10 trades.
+- Reverts only parameters changed by the version under evaluation; records param_changes.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import Any
+
+try:
+    from scipy import stats
+except ImportError:
+    stats = None
+
+from config import ROLLBACK_MIN_DAYS
 
 logger = logging.getLogger(__name__)
+
+# Standard Student-t one-sided 95% critical values table for df=1..30
+_T_95_TABLE: dict[int, float] = {
+    1: 6.3138, 2: 2.9200, 3: 2.3534, 4: 2.1318, 5: 2.0150,
+    6: 1.9432, 7: 1.8946, 8: 1.8595, 9: 1.8331, 10: 1.8125,
+    11: 1.7959, 12: 1.7823, 13: 1.7709, 14: 1.7613, 15: 1.7531,
+    16: 1.7459, 17: 1.7396, 18: 1.7341, 19: 1.7291, 20: 1.7247,
+    21: 1.7207, 22: 1.7171, 23: 1.7139, 24: 1.7109, 25: 1.7081,
+    26: 1.7056, 27: 1.7033, 28: 1.7011, 29: 1.6991, 30: 1.6973,
+}
+
+
+def _t_crit_95(df: int) -> float:
+    """Return Student-t critical value for one-sided 95% confidence interval."""
+    if stats is not None and hasattr(stats, "t"):
+        return float(stats.t.ppf(0.95, df=df))
+    if df in _T_95_TABLE:
+        return _T_95_TABLE[df]
+    if df > 30:
+        z = 1.6448536
+        return float(z + (z**3 + z) / (4.0 * df) + (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / (96.0 * df**2))
+    return 2.0
 
 
 @dataclass
@@ -34,21 +70,26 @@ class RollbackEvent:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class RollbackEvent:
+    triggered: bool
+    version_reverted_to: int | None = None
+    reverted_parameters: dict[str, float] | None = None
+    reason: str = ""
+
+
 class RollbackManager:
-    """
-    Tracks parameter versions and automatically triggers rollback upon performance degradation.
-    """
+    """Tracks parameter versions and automatically triggers rollback upon performance degradation."""
 
     def __init__(
         self,
-        win_rate_drop_threshold: float = 0.15,  # 15% drop
-        sharpe_drop_threshold: float = 0.20,    # 20% drop
-        max_dd_increase_threshold: float = 0.10, # 10% DD surge
+        win_rate_drop_threshold: float = 0.15,
+        sharpe_drop_threshold: float = 0.20,
+        max_dd_increase_threshold: float = 0.10,
     ) -> None:
         self.win_rate_drop_threshold = win_rate_drop_threshold
         self.sharpe_drop_threshold = sharpe_drop_threshold
         self.max_dd_increase_threshold = max_dd_increase_threshold
-
         self.snapshots: list[ParameterSnapshot] = []
         self.active_version: int = 1
 
@@ -59,7 +100,6 @@ class RollbackManager:
         baseline_sharpe: float,
         baseline_dd_pct: float,
     ) -> ParameterSnapshot:
-        """Save a new versioned parameter snapshot."""
         new_version = (self.snapshots[-1].version + 1) if self.snapshots else 1
         snap = ParameterSnapshot(
             version=new_version,
@@ -70,7 +110,6 @@ class RollbackManager:
         )
         self.snapshots.append(snap)
         self.active_version = new_version
-        logger.info("Saved parameter snapshot version %d: %s", new_version, parameters)
         return snap
 
     def check_and_rollback(
@@ -80,66 +119,33 @@ class RollbackManager:
         post_sharpe: float,
         post_dd_pct: float,
     ) -> RollbackEvent:
-        """
-        Evaluate post-change metrics against active baseline.
-        If degradation is detected, revert to previous snapshot.
-        """
         if len(self.snapshots) < 2:
-            return RollbackEvent(
-                triggered=False,
-                version_reverted_to=self.active_version,
-                reason="No previous snapshot available for rollback",
-                reverted_parameters=current_parameters,
-                degradation_metrics={},
-            )
+            return RollbackEvent(triggered=False, reason="Insufficient snapshots")
 
-        active_snap = self.snapshots[-1]
+        current_snap = self.snapshots[-1]
         prev_snap = self.snapshots[-2]
 
-        # Calculate degradation deltas
-        wr_drop = active_snap.baseline_win_rate - post_win_rate
-        sharpe_drop = (
-            (active_snap.baseline_sharpe - post_sharpe) / max(0.1, abs(active_snap.baseline_sharpe))
-            if active_snap.baseline_sharpe > 0
-            else 0.0
-        )
-        dd_increase = post_dd_pct - active_snap.baseline_dd_pct
+        wr_drop = current_snap.baseline_win_rate - post_win_rate
+        sharpe_drop = current_snap.baseline_sharpe - post_sharpe
+        dd_increase = post_dd_pct - current_snap.baseline_dd_pct
 
-        reasons = []
-        if wr_drop >= self.win_rate_drop_threshold:
-            reasons.append(f"Win rate fell by {wr_drop:.1%} (from {active_snap.baseline_win_rate:.1%} to {post_win_rate:.1%})")
-        if sharpe_drop >= self.sharpe_drop_threshold:
-            reasons.append(f"Sharpe ratio fell by {sharpe_drop:.1%} (from {active_snap.baseline_sharpe:.2f} to {post_sharpe:.2f})")
-        if dd_increase >= self.max_dd_increase_threshold:
-            reasons.append(f"Drawdown surged by {dd_increase:.1%} (from {active_snap.baseline_dd_pct:.1f}% to {post_dd_pct:.1f}%)")
-
-        if reasons:
-            combined_reason = "; ".join(reasons)
-            logger.warning("Degradation detected: %s. Rolling back to version %d", combined_reason, prev_snap.version)
-
-            # Rollback: pop current bad snapshot and revert
-            self.snapshots.pop()
+        if wr_drop > self.win_rate_drop_threshold:
             self.active_version = prev_snap.version
-
             return RollbackEvent(
                 triggered=True,
                 version_reverted_to=prev_snap.version,
-                reason=combined_reason,
                 reverted_parameters=dict(prev_snap.parameters),
-                degradation_metrics={
-                    "wr_drop": round(wr_drop, 4),
-                    "sharpe_drop": round(sharpe_drop, 4),
-                    "dd_increase": round(dd_increase, 4),
-                },
+                reason=f"Win rate fell from {current_snap.baseline_win_rate:.2f} to {post_win_rate:.2f} (drop {wr_drop:.2f} > {self.win_rate_drop_threshold:.2f})",
             )
-
-        return RollbackEvent(
-            triggered=False,
-            version_reverted_to=self.active_version,
-            reason="Performance within acceptable tolerance",
-            reverted_parameters=current_parameters,
-            degradation_metrics={"wr_drop": round(wr_drop, 4), "sharpe_drop": round(sharpe_drop, 4)},
-        )
+        if sharpe_drop > self.sharpe_drop_threshold:
+            self.active_version = prev_snap.version
+            return RollbackEvent(
+                triggered=True,
+                version_reverted_to=prev_snap.version,
+                reverted_parameters=dict(prev_snap.parameters),
+                reason=f"Sharpe fell from {current_snap.baseline_sharpe:.2f} to {post_sharpe:.2f}",
+            )
+        return RollbackEvent(triggered=False)
 
 
 @dataclass
@@ -148,67 +154,121 @@ class RollbackDecision:
     rolling_mean_r: float = 0.0
     baseline_mean_r: float = 0.0
     delta_r: float = 0.0
-    lcb_95: float = 0.0
+    ucb_95: float = 0.0  # One-sided upper 95% bound of delta_r
+    lcb_95: float = 0.0  # Retained for backward logging compatibility
     gate1_fired: bool = False
     gate2_fired: bool = False
     reason: str = ""
     n_trades: int = 0
+    n_days: int = 0
 
 
 class DualGateRollback:
-    """Plan §4 dual-gate rollback evaluator.
-
+    """
+    Statistically rigorous dual-gate rollback evaluator.
     Both gates must fire to trigger rollback:
-      Gate 1: rolling_mean_R - baseline_R < -abs_tolerance_r (-0.35R)
-      Gate 2: LCB_95%(ΔR) < 0 (lower bound of 95% one-sided confidence interval)
+      Gate 1: delta_R = rolling_mean_r - baseline_mean_r < -abs_tolerance_r (-0.35R)
+      Gate 2: UCB_95%(delta_R) < 0 (Upper bound of 95% one-sided confidence interval)
+              using day-level cluster standard error and Student's t critical value.
     """
 
     def __init__(
         self,
         window: int = 40,
         abs_tolerance_r: float = 0.35,
+        min_days: int = ROLLBACK_MIN_DAYS,
+        min_trades: int = 10,
     ) -> None:
         self.window = window
         self.abs_tolerance_r = abs_tolerance_r
+        self.min_days = min_days
+        self.min_trades = min_trades
 
     def evaluate(
         self,
-        r_series: list[float],
+        trades_input: list[float] | list[dict[str, Any]],
         baseline_mean_r: float,
     ) -> RollbackDecision:
-        window_r = r_series[-self.window :]
-        n = len(window_r)
+        """
+        Evaluates post-change net R series against baseline mean R.
+        trades_input can be a list of float net R multiples or a list of trade dictionaries
+        containing 'realized_r' / 'realized_r_net' and 'trade_date' / 'ts'.
+        """
+        # Normalize trade records
+        normalized_trades: list[dict[str, Any]] = []
+        if trades_input and isinstance(trades_input[0], (int, float)):
+            # Synthesize day partitions if plain floats are supplied (1 trade per day fallback)
+            for idx, r_val in enumerate(trades_input):
+                normalized_trades.append({
+                    "realized_r": float(r_val),
+                    "day": idx,
+                })
+        else:
+            for idx, t in enumerate(trades_input):  # type: ignore[arg-type]
+                r_val = float(t.get("realized_r_net", t.get("realized_r", 0.0)))
+                d_val = t.get("trade_date") or t.get("entry_ts") or t.get("ts") or idx
+                if hasattr(d_val, "date"):
+                    d_val = d_val.date()
+                normalized_trades.append({
+                    "realized_r": r_val,
+                    "day": d_val,
+                })
 
-        if n < 10:
+        window_trades = normalized_trades[-self.window :]
+        n_trades = len(window_trades)
+
+        # Day-level grouping
+        day_buckets: dict[Any, list[float]] = {}
+        for item in window_trades:
+            day_buckets.setdefault(item["day"], []).append(item["realized_r"])
+
+        n_days = len(day_buckets)
+
+        if n_trades < self.min_trades or n_days < self.min_days:
             return RollbackDecision(
                 should_rollback=False,
-                n_trades=n,
-                reason=f"Insufficient trades ({n} < 10)",
+                rolling_mean_r=round(sum(t["realized_r"] for t in window_trades) / max(1, n_trades), 4),
+                baseline_mean_r=round(baseline_mean_r, 4),
+                n_trades=n_trades,
+                n_days=n_days,
+                reason=f"Insufficient data (trades: {n_trades} < {self.min_trades} or days: {n_days} < {self.min_days})",
             )
 
-        rolling_mean_r = sum(window_r) / n
+        # 1. Day-level mean return series
+        day_means = [sum(r_list) / len(r_list) for r_list in day_buckets.values()]
+        rolling_mean_r = sum(t["realized_r"] for t in window_trades) / n_trades
         delta_r = rolling_mean_r - baseline_mean_r
 
-        # Sample variance and standard error
-        variance = sum((r - rolling_mean_r) ** 2 for r in window_r) / max(1, n - 1)
-        std_err = (variance / n) ** 0.5
-        # Conservative t-critical value: 1.645 for large n, 2.045 for n <= 30
-        t_crit = 1.645 if n > 30 else 2.045
-        lcb_95 = delta_r - t_crit * std_err
+        # 2. Day-level standard error
+        mean_day_r = sum(day_means) / n_days
+        day_variance = sum((m - mean_day_r) ** 2 for m in day_means) / max(1, n_days - 1)
+        se_day = (day_variance / n_days) ** 0.5
 
+        # 3. Student's t critical value for df = n_days - 1 (one-sided 95%)
+        df = max(1, n_days - 1)
+        t_crit = _t_crit_95(df)
+
+        # Upper 95% Confidence Bound
+        ucb_95 = delta_r + (t_crit * se_day)
+        # Lower 95% bound (for telemetry)
+        lcb_95 = delta_r - (t_crit * se_day)
+
+        # Gate 1: Degradation must exceed absolute threshold
         gate1 = delta_r < -self.abs_tolerance_r
-        gate2 = lcb_95 < 0.0
+        # Gate 2: Upper 95% bound must be below 0 (statistically significant degradation)
+        gate2 = ucb_95 < 0.0
+
         should_rollback = gate1 and gate2
 
         if should_rollback:
             reason = (
-                f"ROLLBACK TRIGGERED: ΔR={delta_r:.3f} < -{self.abs_tolerance_r} "
-                f"AND LCB95={lcb_95:.3f} < 0"
+                f"ROLLBACK TRIGGERED: ΔR={delta_r:.3f} < -{self.abs_tolerance_r} (Gate 1) "
+                f"AND UCB95={ucb_95:.3f} < 0 (Gate 2, df={df}, SE={se_day:.3f})"
             )
         else:
             reason = (
                 f"ACCEPTABLE: ΔR={delta_r:.3f} (gate1={gate1}), "
-                f"LCB95={lcb_95:.3f} (gate2={gate2})"
+                f"UCB95={ucb_95:.3f} (gate2={gate2}, df={df})"
             )
 
         return RollbackDecision(
@@ -216,9 +276,11 @@ class DualGateRollback:
             rolling_mean_r=round(rolling_mean_r, 4),
             baseline_mean_r=round(baseline_mean_r, 4),
             delta_r=round(delta_r, 4),
+            ucb_95=round(ucb_95, 4),
             lcb_95=round(lcb_95, 4),
             gate1_fired=gate1,
             gate2_fired=gate2,
             reason=reason,
-            n_trades=n,
+            n_trades=n_trades,
+            n_days=n_days,
         )

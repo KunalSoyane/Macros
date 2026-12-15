@@ -263,7 +263,10 @@ def test_learner_service_persistence_and_dashboard(client_authenticated, require
 
     service.resolve_prediction(pred_id, realized_pnl=120.0, outcome="WIN")
 
-    # 2. Run self-tuning cycle (positive performance -> adapt parameters)
+    # 2. Run self-tuning cycle (seed initial baseline + positive performance -> adapt parameters)
+    if not service._active_params:
+        service._active_params = {"sizing_multiplier": 1.0, "tp_multiplier": 2.5, "sl_multiplier": 1.0}
+    service.rollback_mgr.create_snapshot(dict(service._active_params), 0.55, 1.2, 2.0)
     tune_res = service.tune_and_adapt(
         recent_win_rate=0.65,
         recent_sharpe=1.8,

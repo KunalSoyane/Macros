@@ -86,8 +86,11 @@ def should_trigger_ip_check(force: bool = False) -> tuple[bool, str]:
 
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
 
-    # Check 1: Is current public IP different from whitelisted IP?
-    whitelisted = settings.UPSTOX_WHITELISTED_IP.strip()
+    # Check 1: Is current public IP different from effective whitelisted IP (Redis -> .env)?
+    from login.ip_guard import get_effective_whitelisted_ip
+    from login.upstox_login import get_redis_client
+
+    whitelisted = get_effective_whitelisted_ip(get_redis_client())
     if whitelisted and whitelisted not in ("0.0.0.0", "127.0.0.1", ""):
         try:
             current_ip = get_current_public_ip()
@@ -256,10 +259,15 @@ def update_upstox_static_ips_with_driver(
 
 
 def _sync_local_ip_config(new_ip: str, redis_client: Any = None) -> None:
-    """Update settings, .env file, and clear Redis freeze flag."""
-    settings.UPSTOX_WHITELISTED_IP = new_ip
+    """Update writable Redis config, .env file, and clear Redis freeze flag."""
+    if redis_client is not None:
+        try:
+            redis_client.set("macros:config:upstox_whitelisted_ip", new_ip)
+            logger.info("Stored effective UPSTOX_WHITELISTED_IP in Redis: %s", new_ip)
+        except Exception as exc:
+            logger.warning("Failed to store effective IP in Redis: %s", exc)
 
-    # Update .env
+    # Update .env (no object.__setattr__ mutation; readers use get_effective_whitelisted_ip(redis))
     try:
         set_key(str(ENV_FILE_PATH), "UPSTOX_WHITELISTED_IP", new_ip)
         logger.info("Updated UPSTOX_WHITELISTED_IP=%s in %s", new_ip, ENV_FILE_PATH)
@@ -293,11 +301,9 @@ def _record_ip_audit(action: str, slot: str, ip: str, status: str, reason: str =
 
 def run_standalone_ip_update(force: bool = False) -> None:
     """CLI / cron entrypoint to run IP update using Selenium."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format='{"ts": "%(asctime)s", "lvl": "%(levelname)s", "svc": "upstox-ip", "msg": "%(message)s"}',
-        stream=sys.stdout,
-    )
+    from utils.logging_filter import configure_logging_redaction
+
+    configure_logging_redaction(service_name="upstox-ip")
 
     should_run, reason = should_trigger_ip_check(force=force)
     if not should_run:
@@ -329,14 +335,25 @@ def run_standalone_ip_update(force: bool = False) -> None:
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--user-data-dir=/tmp/chrome-user-data")
     options.add_argument("--window-size=1920,1080")
 
+    import shutil
+    sys_driver = shutil.which("chromedriver") or ("/usr/bin/chromedriver" if os.path.exists("/usr/bin/chromedriver") else None)
+    sys_chrome = shutil.which("chromium") or shutil.which("chromium-browser") or ("/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None)
+
+    if sys_chrome:
+        options.binary_location = sys_chrome
+
     service = None
-    try:
-        from webdriver_manager.chrome import ChromeDriverManager
-        service = Service(ChromeDriverManager().install())
-    except Exception:
-        service = None
+    if sys_driver:
+        service = Service(executable_path=sys_driver)
+    else:
+        try:
+            from webdriver_manager.chrome import ChromeDriverManager
+            service = Service(ChromeDriverManager().install())
+        except Exception:
+            service = None
 
     driver = webdriver.Chrome(service=service, options=options) if service else webdriver.Chrome(options=options)
     try:

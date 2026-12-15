@@ -24,6 +24,14 @@ from datetime import UTC, datetime
 from core.strategies.proposal import AllocationResult, Proposal, RejectedProposal
 from core.strategies.sizing import check_sector_budget
 
+try:
+    from config import settings
+except ImportError:
+    try:
+        from macros.config import settings  # type: ignore[no-reuse-def]
+    except ImportError:
+        settings = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,6 +87,17 @@ class ProposalAllocator:
         for proposal in candidates:
             if len(selected) >= self.config.selected_per_cycle:
                 rejected.append(RejectedProposal(proposal=proposal, reason="quota_filled"))
+                continue
+
+            # ── Filter 0: Data source integrity ──────────────────────────────
+            _env = getattr(settings, "MACROS_ENV", "dev") if settings is not None else "dev"
+            if _env != "dev" and getattr(proposal, "source", "upstox_live") == "synthetic":
+                logger.warning(
+                    "Rejecting proposal %s: synthetic data source is forbidden in %s mode",
+                    proposal.proposal_id,
+                    _env,
+                )
+                rejected.append(RejectedProposal(proposal=proposal, reason="synthetic_data_forbidden"))
                 continue
 
             # ── Filter 1: edge_below_cost ─────────────────────────────────────
@@ -268,21 +287,31 @@ class ProposalAllocator:
 
         with get_db_session() as session:
             for ep in enrichments:
+                # Build Kronos signal JSON blob (None when Kronos was disabled/unavailable)
+                kronos_signal_json: str | None = None
+                if getattr(ep, "kronos_direction", None) is not None:
+                    kronos_signal_json = json.dumps({
+                        "direction": ep.kronos_direction,
+                        "confidence": ep.kronos_confidence,
+                        "delta": ep.kronos_delta,
+                    })
+
                 session.execute(text("""
                     INSERT INTO proposal_enrichments
                         (proposal_id, cycle_id, symbol, sentiment_score,
                          base_confidence, adjusted_confidence, sources, objections,
                          key_themes, source_conflict, in_no_trade_window,
-                         no_trade_reason, llm_provider, ts)
+                         no_trade_reason, llm_provider, kronos_signal, ts)
                     VALUES
                         (:pid, :cid, :sym, :sent, :base_conf, :adj_conf,
                          :sources, :objections, :themes, :conflict,
-                         :no_trade, :no_trade_reason, :provider, now())
+                         :no_trade, :no_trade_reason, :provider, :kronos_signal, now())
                     ON CONFLICT (proposal_id) DO UPDATE SET
                         sentiment_score = EXCLUDED.sentiment_score,
                         adjusted_confidence = EXCLUDED.adjusted_confidence,
                         objections = EXCLUDED.objections,
-                        llm_provider = EXCLUDED.llm_provider
+                        llm_provider = EXCLUDED.llm_provider,
+                        kronos_signal = EXCLUDED.kronos_signal
                 """), {
                     "pid": ep.proposal.proposal_id,
                     "cid": ep.proposal.cycle_id,
@@ -297,6 +326,7 @@ class ProposalAllocator:
                     "no_trade": bool(ep.in_no_trade_window),
                     "no_trade_reason": ep.no_trade_reason,
                     "provider": ep.llm_provider,
+                    "kronos_signal": kronos_signal_json,
                 })
 
 

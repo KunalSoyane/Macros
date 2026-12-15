@@ -31,8 +31,9 @@ class TestMacrosEnvDefault:
         assert s.MACROS_ENV == "dev"
 
     def test_live_is_blocked(self, minimal_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Security gate: live mode must be blocked in v1."""
+        """Security gate: live mode must be blocked when unarmed."""
         monkeypatch.setenv("MACROS_ENV", "live")
+        monkeypatch.setenv("LIVE_TRADING_ARMED", "false")
         with pytest.raises(Exception, match="live"):
             Settings()
 

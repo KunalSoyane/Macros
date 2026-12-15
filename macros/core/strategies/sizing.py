@@ -45,6 +45,156 @@ class SizingResult:
     kelly_f: float | None = None
 
 
+@dataclass(frozen=True)
+class SizeResult:
+    """Dataclass holding the output of unified risk-capped position sizing and fee-R calculation."""
+    stop_pct: float
+    qty: int
+    notional: float
+    actual_risk_inr: float
+    fees: float
+    fee_R: float
+    branch: str
+
+
+def compute_stop_pct(atr: float, price: float, atr_sl_mult: float = 1.5) -> float:
+    """
+    Compute stop-loss percentage as a fraction (e.g. 0.006 for 0.6%)
+    from price and ATR(14) using the live 3-branch volatility formula:
+    - Low volatility (ATR% < 0.8%): max(0.006, atr_pct * 0.85)
+    - Medium volatility (0.8% <= ATR% <= 2.0%): (atr * atr_sl_mult) / price (default 1.5x)
+    - High volatility (ATR% > 2.0%): min(price * 0.035, atr * max(1.2, atr_sl_mult)) / price
+    """
+    if price <= 0.0 or atr <= 0.0:
+        return 0.006
+    atr_pct = atr / price
+    if atr_pct < 0.008:
+        return max(0.006, atr_pct * 0.85)
+    elif atr_pct <= 0.020:
+        return (atr * atr_sl_mult) / price
+    else:
+        return min(price * 0.035, atr * max(1.2, atr_sl_mult)) / price
+
+
+def get_volatility_branch(atr: float, price: float) -> str:
+    """Return volatility branch identifier: 'low_vol', 'med_vol', or 'high_vol'."""
+    if price <= 0.0:
+        return "low_vol"
+    atr_pct = atr / price
+    if atr_pct < 0.008:
+        return "low_vol"
+    elif atr_pct <= 0.020:
+        return "med_vol"
+    return "high_vol"
+
+
+def size_position(
+    price: float,
+    atr: float,
+    equity: float,
+    product: str = "equity_intraday",
+    max_risk_pct: float = 2.0,
+    max_leverage: float = 5.0,
+    lot_size: int = 1,
+    atr_sl_mult: float = 1.5,
+    slippage_pct: float = 0.0,
+) -> SizeResult:
+    """
+    Unified position sizing and fee-R calculation used by both screener gate and sizing.
+    Calculates the risk-capped position size, worst-case fill/slippage, round-trip fees,
+    and fee_R (fees / actual_risk_inr).
+
+    Formula:
+      - stop_pct = compute_stop_pct(atr, price, atr_sl_mult)
+      - risk_budget_inr = equity * (max_risk_pct / 100)
+      - risk_per_share = stop_pct * price (with optional slippage)
+      - qty = min(floor(risk_budget_inr / risk_per_share), floor(equity * leverage / price)) // lot * lot
+      - actual_risk = qty * risk_per_share
+      - notional = qty * price
+      - fees = calculate_round_trip_fees(notional, notional, product=product).total_fee
+      - fee_R = fees / actual_risk
+    """
+    if price <= 0.0 or atr <= 0.0 or equity <= 0.0:
+        return SizeResult(
+            stop_pct=0.004,
+            qty=0,
+            notional=0.0,
+            actual_risk_inr=0.0,
+            fees=0.0,
+            fee_R=float("inf"),
+            branch="low_vol",
+        )
+
+    stop_pct = compute_stop_pct(atr, price, atr_sl_mult)
+    branch = get_volatility_branch(atr, price)
+
+    risk_inr = equity * (max_risk_pct / 100.0)
+
+    if slippage_pct > 0.0:
+        worst_entry = price * (1.0 + slippage_pct)
+        sl_price = price * (1.0 - stop_pct)
+        risk_per_share = max(0.001, worst_entry - sl_price)
+    else:
+        risk_per_share = stop_pct * price
+
+    if risk_per_share <= 0:
+        return SizeResult(
+            stop_pct=stop_pct,
+            qty=0,
+            notional=0.0,
+            actual_risk_inr=0.0,
+            fees=0.0,
+            fee_R=float("inf"),
+            branch=branch,
+        )
+
+    max_qty_by_risk = math.floor(risk_inr / risk_per_share)
+
+    # Leverage caps
+    if product in ("equity_delivery", "delivery", "cnc"):
+        max_notional = equity * 1.0
+    elif product == "crypto":
+        eff_crypto_lev = min(max_leverage, getattr(settings, "CRYPTO_MAX_LEVERAGE", 5.0) if settings else 5.0)
+        max_notional = equity * eff_crypto_lev
+    else:
+        max_notional = equity * max_leverage
+
+    max_qty_by_leverage = math.floor(max_notional / price)
+    raw_qty = min(max_qty_by_risk, max_qty_by_leverage)
+
+    effective_lot = lot_size if lot_size >= 1 else 1
+    qty = (raw_qty // effective_lot) * effective_lot
+
+    if qty < 1:
+        return SizeResult(
+            stop_pct=stop_pct,
+            qty=0,
+            notional=0.0,
+            actual_risk_inr=0.0,
+            fees=0.0,
+            fee_R=float("inf"),
+            branch=branch,
+        )
+
+    notional = round(qty * price, 2)
+    actual_risk = round(qty * risk_per_share, 2)
+
+    from exec.fees import calculate_round_trip_fees
+    fee_breakdown = calculate_round_trip_fees(notional, notional, product=product)
+    fees = float(fee_breakdown.total_fee)
+    fee_R = round(fees / actual_risk, 4) if actual_risk > 0 else float("inf")
+
+    return SizeResult(
+        stop_pct=stop_pct,
+        qty=qty,
+        notional=notional,
+        actual_risk_inr=actual_risk,
+        fees=fees,
+        fee_R=fee_R,
+        branch=branch,
+    )
+
+
 def wilson_score_lower_bound(wins: int, total: int, z: float = 1.95996) -> float:
     """
     Wilson score interval 95% lower bound for binomial proportion.
@@ -188,17 +338,17 @@ def compute_sl_tp(
 
         if atr_pct < 0.008:
             # Low volatility (calm large-caps moving ~0.4% - 0.7% daily)
-            sl_pct = max(0.004, atr_pct * 0.85)
+            sl_pct = compute_stop_pct(atr, entry_price, atr_sl_mult)
             tp_pct = max(0.009, sl_pct * 2.2)
             sl_dist = entry_price * sl_pct
             tp_dist = entry_price * tp_pct
         elif atr_pct <= 0.020:
             # Medium volatility (0.8% - 2.0% daily range)
-            sl_dist = atr * atr_sl_mult
+            sl_dist = entry_price * compute_stop_pct(atr, entry_price, atr_sl_mult)
             tp_dist = max(atr * atr_tp_mult, sl_dist * min_rr_ratio)
         else:
             # High volatility (> 2.0% daily range, e.g. momentum stocks, crypto)
-            sl_dist = min(entry_price * 0.035, atr * max(1.2, atr_sl_mult))
+            sl_dist = entry_price * compute_stop_pct(atr, entry_price, atr_sl_mult)
             tp_dist = max(sl_dist * 2.3, atr * atr_tp_mult)
 
         # Enforce minimum profit floor to guarantee net profitability after fees
@@ -207,35 +357,12 @@ def compute_sl_tp(
         if tp_dist < sl_dist * min_rr_ratio:
             tp_dist = sl_dist * min_rr_ratio
 
-    # ── Fee-floor enforcement ─────────────────────────────────────────────────
-    # Ensure the stop distance is wide enough that round-trip fees never exceed
-    # MAX_COST_R of 1R, regardless of the volatility regime.  Uses an 85%
-    # target (cost_R ≤ 0.85 × max_cost_r) so the expectancy check also passes.
-    #
-    # Approximation of Upstox MIS round-trip fee (per-leg brokerage capped at
-    # ₹20, plus STT/exchange/GST ≈ 0.04% of turnover):
-    #   approx_fee ≈ 2 × min(20, 0.1% × notional) + 0.04% × notional
-    # We use 0.045% to ensure the approximation slightly over-estimates actual
-    # fees so the floor is conservative (wider stops are always safer).
-    try:
-        from config import settings as _cfg
-        _max_cost_r: float = getattr(_cfg, "MAX_COST_R", 0.25)
-    except Exception:
-        _max_cost_r = 0.25
-
-    _target = 0.85  # aim for cost_R ≤ 85% of max_cost_r after widening
-    _leg_brokerage = min(20.0, 0.001 * entry_price)
-    _approx_rt_fee = 2.0 * _leg_brokerage + 0.00045 * entry_price  # conservative over-estimate
-    _min_sl_dist = _approx_rt_fee / (_max_cost_r * _target)
-    if sl_dist < _min_sl_dist:
-        logger.debug(
-            "compute_sl_tp: widening sl_dist %.4f → %.4f (fee-floor: approx_fee=%.4f, max_cost_r=%.2f)",
-            sl_dist, _min_sl_dist, _approx_rt_fee, _max_cost_r,
-        )
-        sl_dist = _min_sl_dist
-        # Maintain R/R ≥ min_rr_ratio with the widened stop
-        if tp_dist < sl_dist * min_rr_ratio:
-            tp_dist = sl_dist * min_rr_ratio
+    # ── B2: Fee-floor widening REMOVED ─────────────────────────────────────
+    # The old code widened SL to ensure round-trip fees < MAX_COST_R of 1R.
+    # This distorted RR (audit showed 1.88 instead of 2.0) and caused targets
+    # to be unreachable. Fee viability is now enforced as a REJECTION gate in
+    # the allocator (edge_below_cost filter) rather than silently widening the
+    # stop. This preserves the intended RR ratio and guarantees RR >= min_rr_ratio.
 
     if side == "BUY":
         sl = round(entry_price - sl_dist, 2)
@@ -296,6 +423,7 @@ def size_proposal(
     trade_history_wins: int | None = None,
     trade_history_total: int | None = None,
     risk_inr: float | None = None,
+    slippage_pct: float = 0.0,
 ) -> SizingResult:
     """
     Compute requested lot quantity that fits within the risk budget and notional limits.
@@ -316,7 +444,15 @@ def size_proposal(
       If trade_history_total and risk_inr are omitted, legacy risk budget
       r = equity * max_risk_pct / 100 is used.
     """
-    risk_per_share = abs(entry_price - sl)
+    if slippage_pct > 0.0:
+        if side.upper() == "BUY":
+            worst_entry = entry_price * (1.0 + slippage_pct)
+            risk_per_share = max(0.001, worst_entry - sl)
+        else:
+            worst_entry = entry_price * (1.0 - slippage_pct)
+            risk_per_share = max(0.001, sl - worst_entry)
+    else:
+        risk_per_share = abs(entry_price - sl)
     effective_crypto_leverage = crypto_max_leverage if crypto_max_leverage is not None else (
         getattr(settings, "CRYPTO_MAX_LEVERAGE", 5.0) if settings is not None else 5.0
     )

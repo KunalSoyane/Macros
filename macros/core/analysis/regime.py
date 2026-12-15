@@ -47,20 +47,36 @@ class RegimeSnapshot:
     volatility_regime: str   # LOW_VOL | NORMAL_VOL | HIGH_VOL
     trend_regime: str        # TRENDING_UP | TRENDING_DOWN | RANGING
     metrics: dict            # raw inputs for audit
+    symbol: str | None = None  # symbol if scoped to a specific symbol, or None for universe
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "RegimeSnapshot":
-        return cls(**d)
+        return cls(
+            ts=d["ts"],
+            regime_label=d["regime_label"],
+            volatility_regime=d["volatility_regime"],
+            trend_regime=d["trend_regime"],
+            metrics=d.get("metrics", {}),
+            symbol=d.get("symbol"),
+        )
 
 
 # ── Regime classifier ─────────────────────────────────────────────────────────
 
+@dataclass
+class _DebounceState:
+    confirmed_regime: str
+    candidate_regime: str | None = None
+    candidate_count: int = 0
+    last_switch_ts: float = 0.0
+
+
 class RegimeClassifier:
     """
-    Classifies market regime from a list of TechnicalSnapshot objects.
+    Classifies market regime from a list of TechnicalSnapshot objects with debouncing.
 
     Volatility thresholds (ATR% of close):
         LOW_VOL:    atr_pct < 0.5%
@@ -87,18 +103,42 @@ class RegimeClassifier:
     # Minimum fraction of universe that must agree for a trend call
     TREND_QUORUM: float = 0.55
 
-    def classify(self, snapshots: list[TechnicalSnapshot]) -> RegimeSnapshot:
+    def __init__(
+        self,
+        debounce_n: int = 3,
+        min_dwell_s: float = 0.0,
+    ) -> None:
+        self.debounce_n = max(1, debounce_n)
+        self.min_dwell_s = max(0.0, min_dwell_s)
+        self._debounce_states: dict[str | None, _DebounceState] = {}
+
+    def reset_debounce(self, symbol: str | None = None) -> None:
+        """Reset debounce state for a specific symbol or all symbols."""
+        if symbol is not None:
+            self._debounce_states.pop(symbol, None)
+        else:
+            self._debounce_states.clear()
+
+    def classify(
+        self,
+        snapshots: list[TechnicalSnapshot],
+        symbol: str | None = None,
+    ) -> RegimeSnapshot:
         """
-        Derive regime from universe-level snapshots.
+        Derive regime from snapshots with debouncing and symbol attribution.
 
         Args:
-            snapshots: List of TechnicalSnapshot for all tracked symbols.
+            snapshots: List of TechnicalSnapshot.
+            symbol: Optional symbol identifier (inferred from snapshot if 1 item).
 
         Returns:
             RegimeSnapshot with regime classification.
         """
         if not snapshots:
             raise ValueError("classify: no snapshots provided")
+
+        if symbol is None and len(snapshots) == 1:
+            symbol = getattr(snapshots[0], "symbol", None)
 
         n = len(snapshots)
         avg_atr_pct = sum(s.atr_pct for s in snapshots) / n
@@ -130,15 +170,54 @@ class RegimeClassifier:
 
         # ── Label synthesis ─────────────────────────────────────────────────
         if vol_regime == "HIGH_VOL" and trend_regime == "TRENDING_DOWN":
-            label = "RISK_OFF"
+            raw_label = "RISK_OFF"
         elif vol_regime == "HIGH_VOL":
-            label = "HIGH_VOLATILITY"
+            raw_label = "HIGH_VOLATILITY"
         elif trend_regime == "TRENDING_UP":
-            label = "BULLISH_TREND"
+            raw_label = "BULLISH_TREND"
         elif trend_regime == "TRENDING_DOWN":
-            label = "BEARISH_TREND"
+            raw_label = "BEARISH_TREND"
         else:
-            label = "CHOPPY_RANGE"
+            raw_label = "CHOPPY_RANGE"
+
+        # ── Debounce Logic ──────────────────────────────────────────────────
+        now_ts = datetime.now(timezone.utc).timestamp()
+        key = symbol
+        state = self._debounce_states.get(key)
+
+        if state is None or self.debounce_n <= 1:
+            # First observation or debounce disabled
+            confirmed_label = raw_label
+            self._debounce_states[key] = _DebounceState(
+                confirmed_regime=confirmed_label,
+                candidate_regime=None,
+                candidate_count=0,
+                last_switch_ts=now_ts,
+            )
+        else:
+            if raw_label == state.confirmed_regime:
+                state.candidate_regime = None
+                state.candidate_count = 0
+                confirmed_label = state.confirmed_regime
+            else:
+                if raw_label == state.candidate_regime:
+                    state.candidate_count += 1
+                else:
+                    state.candidate_regime = raw_label
+                    state.candidate_count = 1
+
+                dwell_elapsed = (now_ts - state.last_switch_ts) >= self.min_dwell_s
+                if state.candidate_count >= self.debounce_n and dwell_elapsed:
+                    state.confirmed_regime = state.candidate_regime
+                    state.candidate_regime = None
+                    state.candidate_count = 0
+                    state.last_switch_ts = now_ts
+                    confirmed_label = state.confirmed_regime
+                else:
+                    confirmed_label = state.confirmed_regime
+
+        candidate_regime = self._debounce_states[key].candidate_regime
+        candidate_count = self._debounce_states[key].candidate_count
 
         metrics = {
             "avg_atr_pct": round(avg_atr_pct, 4),
@@ -147,19 +226,51 @@ class RegimeClassifier:
             "bearish_count": bearish_count,
             "bullish_pct": round(bullish_count / n * 100, 1),
             "bearish_pct": round(bearish_count / n * 100, 1),
+            "symbol": symbol,
+            "raw_regime_label": raw_label,
+            "debounced": confirmed_label != raw_label,
+            "debounce_n": self.debounce_n,
+            "candidate_regime": candidate_regime,
+            "candidate_count": candidate_count,
         }
 
         snap = RegimeSnapshot(
             ts=datetime.now(timezone.utc).isoformat(),
-            regime_label=label,
+            regime_label=confirmed_label,
             volatility_regime=vol_regime,
             trend_regime=trend_regime,
             metrics=metrics,
+            symbol=symbol,
         )
-        logger.info(
-            "Regime classified: label=%s vol=%s trend=%s atr_pct=%.2f",
-            label, vol_regime, trend_regime, avg_atr_pct,
-        )
+
+        extra_dict: dict[str, Any] = {}
+        if symbol:
+            extra_dict["symbol"] = symbol
+
+        if confirmed_label != raw_label:
+            logger.info(
+                "Regime classified: symbol=%s label=%s (raw=%s debouncing %d/%d) vol=%s trend=%s atr_pct=%.2f",
+                symbol or "UNIVERSE",
+                confirmed_label,
+                raw_label,
+                candidate_count,
+                self.debounce_n,
+                vol_regime,
+                trend_regime,
+                avg_atr_pct,
+                extra=extra_dict,
+            )
+        else:
+            logger.info(
+                "Regime classified: symbol=%s label=%s vol=%s trend=%s atr_pct=%.2f",
+                symbol or "UNIVERSE",
+                confirmed_label,
+                vol_regime,
+                trend_regime,
+                avg_atr_pct,
+                extra=extra_dict,
+            )
+
         return snap
 
     def cache_regime(self, snap: RegimeSnapshot, redis_client: "redis.Redis") -> None:

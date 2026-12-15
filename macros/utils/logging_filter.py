@@ -10,10 +10,11 @@ Enforces zero leakage of credentials, tokens, and webhook secrets across all ser
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
-from typing import TextIO
+from typing import Any, TextIO
 
 from pydantic import SecretStr
 
@@ -61,14 +62,15 @@ class SecretRedactionFilter(logging.Filter):
             val = getattr(settings, field_name, None)
             if isinstance(val, SecretStr):
                 secret_str = val.get_secret_value()
-                if secret_str and len(secret_str) >= 4:
+                if secret_str and len(secret_str) >= 4 and not secret_str.startswith("macros:"):
                     secrets.add(secret_str)
-            elif isinstance(val, str) and any(
-                k in field_name.upper()
-                for k in ("KEY", "SECRET", "PASSWORD", "TOKEN", "HASH")
-            ):
-                if val and len(val) >= 6:
-                    secrets.add(val)
+            elif isinstance(val, str):
+                if val.startswith("macros:"):
+                    continue
+                sensitive_terms = ("API_KEY", "SIGNING_KEY", "SECRET_KEY", "PRIVATE_KEY", "SECRET", "PASSWORD", "TOKEN", "HASH")
+                if any(k in field_name.upper() for k in sensitive_terms):
+                    if val and len(val) >= 6:
+                        secrets.add(val)
 
         # Sort secrets longest-first to prevent partial substring collisions
         return sorted(secrets, key=len, reverse=True)
@@ -107,13 +109,50 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
+class JSONFormatter(logging.Formatter):
+    """
+    Format log records as valid JSON lines using json.dumps to guarantee
+    safe quoting, escaping, and structured parsing by Loki, ELK, and jq.
+    """
+
+    def __init__(self, service_name: str = "core", datefmt: str | None = None) -> None:
+        super().__init__(datefmt=datefmt)
+        self.service_name = service_name
+
+    def format(self, record: logging.LogRecord) -> str:
+        # Resolve message with arguments (SecretRedactionFilter will have already redacted)
+        msg = record.getMessage()
+
+        # Build timestamp consistent with ISO or asctime
+        ts = self.formatTime(record, self.datefmt)
+
+        svc = getattr(record, "svc", None) or self.service_name
+
+        log_entry: dict[str, Any] = {
+            "ts": ts,
+            "lvl": record.levelname,
+            "svc": svc,
+            "msg": msg,
+        }
+
+        # Include symbol field if present on record (e.g., via extra={"symbol": "RELIANCE"})
+        symbol = getattr(record, "symbol", None)
+        if symbol:
+            log_entry["symbol"] = str(symbol)
+
+        if record.exc_info:
+            log_entry["exc_info"] = self.formatException(record.exc_info)
+
+        return json.dumps(log_entry, ensure_ascii=False)
+
+
 def configure_logging_redaction(
     stream: TextIO | None = None,
     service_name: str = "core",
     level: int = logging.INFO,
 ) -> None:
     """
-    Configure root logging with SecretRedactionFilter and mute httpx/httpcore loggers.
+    Configure root logging with SecretRedactionFilter, JSONFormatter, and mute httpx/httpcore loggers.
     """
     out_stream = stream or sys.stdout
 
@@ -122,27 +161,27 @@ def configure_logging_redaction(
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
+    # Ensure uvicorn access logs propagate cleanly to JSONFormatter
+    for logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        u_log = logging.getLogger(logger_name)
+        u_log.handlers = []
+        u_log.propagate = True
+
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 
     redaction_filter = SecretRedactionFilter()
-
-    # Format consistent with existing Docker JSON log format
-    fmt = (
-        '{"ts": "%(asctime)s", "lvl": "%(levelname)s", "svc": "'
-        + service_name
-        + '", "msg": %(message)s}'
-    )
-    formatter = logging.Formatter(fmt)
+    formatter = JSONFormatter(service_name=service_name)
 
     # Check if root logger already has a stream handler writing to this stream
-    handler_exists = False
+    handler_found = False
     for h in root_logger.handlers:
         h.addFilter(redaction_filter)
         if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) == out_stream:
-            handler_exists = True
+            h.setFormatter(formatter)
+            handler_found = True
 
-    if not handler_exists:
+    if not handler_found:
         handler = logging.StreamHandler(out_stream)
         handler.setFormatter(formatter)
         handler.addFilter(redaction_filter)

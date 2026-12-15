@@ -70,7 +70,6 @@ class SymbolScreener:
     Screens a candidate list of symbols, returning an affordable shortlist.
 
     Args:
-        top_n:                    max shortlist size (from settings.SCAN_TOP_N)
         stale_threshold_bars:     number of missed bars before a symbol is
                                   considered stale (default 2 — see Phase doc)
         interval_seconds:         candle interval in seconds (default 300 = 5m)
@@ -78,7 +77,7 @@ class SymbolScreener:
 
     def __init__(
         self,
-        top_n: int = 10,
+        top_n: int | None = None,
         stale_threshold_bars: int = 2,
         interval_seconds: int = 300,
     ) -> None:
@@ -182,9 +181,10 @@ class SymbolScreener:
                 )
             )
 
-        # Sort by score descending, trim to top_n
+        # Sort by score descending; full equity list when top_n is None, otherwise top_n
         shortlist.sort(key=lambda s: s.score, reverse=True)
-        shortlist = shortlist[: self.top_n]
+        if self.top_n is not None:
+            shortlist = shortlist[: self.top_n]
 
         logger.info(
             "Screener: sector=%r shortlist=%d rejected=%d",
@@ -224,3 +224,76 @@ class SymbolScreener:
             row[0]: {"sector": row[1], "lot_size": row[2], "tick_size": row[3]}
             for row in rows
         }
+
+
+class FeeViabilityResult(tuple):
+    """3-tuple subclass (viable, required_sl_pct, max_allowed_sl_pct) with attached size_result."""
+    viable: bool
+    required_sl_pct: float
+    max_allowed_sl_pct: float
+    size_result: Any
+
+    def __new__(cls, viable: bool, required_sl_pct: float, max_allowed_sl_pct: float, size_result: Any):
+        inst = super().__new__(cls, (viable, required_sl_pct, max_allowed_sl_pct))
+        inst.viable = viable
+        inst.required_sl_pct = required_sl_pct
+        inst.max_allowed_sl_pct = max_allowed_sl_pct
+        inst.size_result = size_result
+        return inst
+
+
+def check_fee_viability(
+    price: float,
+    atr: float,
+    equity: float = 10000.0,
+    max_cost_r: float = 0.25,
+    fee_viability_k: float = 1.0,  # Unused in formula; kept for config/signature compatibility
+    product: str = "equity_intraday",
+    max_risk_pct: float = 2.0,
+    max_leverage: float = 5.0,
+    lot_size: int = 1,
+    atr_sl_mult: float = 1.5,
+    slippage_pct: float = 0.0,
+) -> FeeViabilityResult:
+    """
+    Phase C3 (Remodeled): Fee-viability pre-screen gate.
+
+    Evaluated at the RISK-CAPPED notional using the shared size_position() function:
+      stop% -> qty = floor(max_risk_inr / (stop% * price)) limited by leverage
+      -> fees from exec/fees.py at that qty notional -> fee_R = fees / actual_risk_inr
+      -> viable iff fee_R <= max_cost_r AND qty >= 1.
+
+    Returns:
+      FeeViabilityResult(viable, required_sl_pct, max_allowed_sl_pct, size_result)
+      Unpacks as 3-tuple (viable, required_sl_pct, max_allowed_sl_pct) for backwards compatibility.
+    """
+    from core.strategies.sizing import size_position, SizeResult
+    from exec.fees import is_crypto_fee_configured
+
+    if product in ("crypto", "equity_crypto") and not is_crypto_fee_configured():
+        dummy_res = SizeResult(
+            stop_pct=0.004, qty=0, notional=0.0, actual_risk_inr=0.0,
+            fees=0.0, fee_R=float("inf"), branch="low_vol"
+        )
+        return FeeViabilityResult(False, 1.0, 0.0, dummy_res)
+
+    size_res = size_position(
+        price=price,
+        atr=atr,
+        equity=equity,
+        product=product,
+        max_risk_pct=max_risk_pct,
+        max_leverage=max_leverage,
+        lot_size=lot_size,
+        atr_sl_mult=atr_sl_mult,
+        slippage_pct=slippage_pct,
+    )
+
+    is_viable = (size_res.qty >= 1) and (size_res.fee_R <= max_cost_r)
+
+    # Fee % at intended notional
+    fee_pct = (size_res.fees / size_res.notional) if size_res.notional > 0 else 1.0
+    required_sl_pct = fee_pct / max_cost_r
+    max_allowed_sl_pct = size_res.stop_pct
+
+    return FeeViabilityResult(is_viable, required_sl_pct, max_allowed_sl_pct, size_res)

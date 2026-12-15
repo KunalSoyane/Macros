@@ -48,6 +48,18 @@ def get_current_public_ip(timeout_sec: float = 5.0) -> str:
     raise RuntimeError("Unable to determine current public IP from any external service.")
 
 
+def get_effective_whitelisted_ip(redis_client: redis.Redis | None = None) -> str:
+    """Return effective whitelisted IP from Redis or settings."""
+    if redis_client is not None:
+        try:
+            val = redis_client.get("macros:config:upstox_whitelisted_ip")
+            if val:
+                return val.decode("utf-8") if isinstance(val, bytes) else str(val)
+        except Exception:
+            pass
+    return str(getattr(settings, "UPSTOX_WHITELISTED_IP", "")).strip()
+
+
 def check_ip_whitelist(
     current_ip: str | None = None,
     whitelisted_ip: str | None = None,
@@ -56,15 +68,15 @@ def check_ip_whitelist(
     """
     Validate current public IP against UPSTOX_WHITELISTED_IP.
     If mismatch occurs:
-      - Sets IP_FREEZE_REDIS_KEY flag in Redis
-      - Inserts audit log record
-      - Returns False
+      - Live mode: Sets IP_FREEZE_REDIS_KEY flag in Redis, records audit log, returns False.
+      - Paper mode: Logs warning and returns True (does not freeze paper execution).
     """
-    target_whitelisted = whitelisted_ip or settings.UPSTOX_WHITELISTED_IP
+    target_whitelisted = whitelisted_ip or get_effective_whitelisted_ip(redis_client)
+    is_live = getattr(settings, "MACROS_ENV", "paper") == "live"
 
     # Handle 0.0.0.0 / local / unset whitelist explicitly (P7)
     if target_whitelisted in ("0.0.0.0", "127.0.0.1", ""):  # noqa: S104
-        if getattr(settings, "MACROS_ENV", "paper") == "live":
+        if is_live:
             logger.error(
                 "CRITICAL: UPSTOX_WHITELISTED_IP=%s is invalid for live trading! Freezing.",
                 target_whitelisted,
@@ -85,20 +97,31 @@ def check_ip_whitelist(
         try:
             current_ip = get_current_public_ip()
         except Exception as exc:
-            logger.warning("Could not determine public IP (%s) — activating cautionary freeze", exc)
-            _trigger_ip_freeze(
-                "unknown", target_whitelisted, redis_client, reason="ip_lookup_failed"
-            )
-            return False
+            logger.warning("Could not determine public IP (%s)", exc)
+            if is_live:
+                _trigger_ip_freeze(
+                    "unknown", target_whitelisted, redis_client, reason="ip_lookup_failed"
+                )
+                return False
+            return True
 
     if current_ip != target_whitelisted:
-        logger.error(
-            "CRITICAL: Public IP mismatch! Current IP=%s, Whitelisted IP=%s. Freezing trading.",
-            current_ip,
-            target_whitelisted,
-        )
-        _trigger_ip_freeze(current_ip, target_whitelisted, redis_client, reason="ip_mismatch")
-        return False
+        if is_live:
+            logger.error(
+                "CRITICAL: Public IP mismatch! Current IP=%s, Whitelisted IP=%s. Freezing trading.",
+                current_ip,
+                target_whitelisted,
+            )
+            _trigger_ip_freeze(current_ip, target_whitelisted, redis_client, reason="ip_mismatch")
+            return False
+        else:
+            logger.warning(
+                "WARNING: Public IP mismatch in %s mode (Current IP=%s, Whitelisted IP=%s). Proceeding without freeze in paper mode.",
+                getattr(settings, "MACROS_ENV", "paper"),
+                current_ip,
+                target_whitelisted,
+            )
+            return True
 
     # Clear freeze flag if IP matches
     if redis_client is not None:

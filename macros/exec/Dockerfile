@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+ARG GIT_SHA=unknown
+LABEL build.git-sha=${GIT_SHA}
+
 RUN groupadd -r macros && useradd -r -g macros -u 1000 macros
 
 WORKDIR /app
@@ -12,7 +15,6 @@ COPY risk_guard/ ./risk_guard/
 COPY core/ ./core/
 COPY login/ ./login/
 COPY utils/ ./utils/
-COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/
 COPY config.py ./
 

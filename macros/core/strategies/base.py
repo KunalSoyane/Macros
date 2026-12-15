@@ -40,6 +40,8 @@ class BaseStrategy(ABC):
     name: str
     #: Semantic version string e.g. "1.0.0".
     version: str = "1.0.0"
+    #: Last rejection reason set before returning None
+    last_reject: str | None = None
 
     @abstractmethod
     def generate(

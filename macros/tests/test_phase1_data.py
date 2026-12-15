@@ -233,7 +233,10 @@ class TestCandleValidationFixtures:
 class TestIPGuardFreeze:
     """Security gate 4: IP mismatch simulation freezes entries and records alert."""
 
-    def test_ip_mismatch_sets_freeze_flag_and_audit(self, require_redis: None, require_postgres: None) -> None:
+    def test_ip_mismatch_sets_freeze_flag_and_audit(self, require_redis: None, require_postgres: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        from types import SimpleNamespace
+        from login import ip_guard
+        monkeypatch.setattr(ip_guard, "settings", SimpleNamespace(MACROS_ENV="live", UPSTOX_WHITELISTED_IP="203.0.113.10"))
         r = get_redis_client()
         r.delete(IP_FREEZE_REDIS_KEY)
 

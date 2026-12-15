@@ -239,6 +239,128 @@ class TestRegimeClassifier:
         with pytest.raises(ValueError):
             clf.classify([])
 
+    def test_symbol_field_inference_and_explicit_assignment(self) -> None:
+        snaps = self._make_snapshots(
+            n=1, ema9=110.0, ema21=105.0, ema50=100.0, last_close=115.0, vwap_val=112.0, atr_pct=0.8
+        )
+        assert snaps[0].symbol == "SYM0"
+
+        clf = RegimeClassifier(debounce_n=1)
+        res_inferred = clf.classify(snaps)
+        assert res_inferred.symbol == "SYM0"
+        assert res_inferred.metrics["symbol"] == "SYM0"
+
+        res_explicit = clf.classify(snaps, symbol="TCS")
+        assert res_explicit.symbol == "TCS"
+        assert res_explicit.metrics["symbol"] == "TCS"
+
+    def test_regime_debounce_requires_n_consecutive_ticks(self) -> None:
+        bull_snaps = self._make_snapshots(
+            n=6, ema9=110.0, ema21=105.0, ema50=100.0, last_close=115.0, vwap_val=112.0, atr_pct=0.8
+        )
+        bear_snaps = self._make_snapshots(
+            n=6, ema9=90.0, ema21=95.0, ema50=100.0, last_close=85.0, vwap_val=92.0, atr_pct=0.8
+        )
+
+        clf = RegimeClassifier(debounce_n=3)
+
+        # 1. Initial observation sets confirmed regime immediately
+        res1 = clf.classify(bull_snaps)
+        assert res1.regime_label == "BULLISH_TREND"
+        assert res1.metrics["debounced"] is False
+
+        # 2. First bearish tick — debounced: holds BULLISH_TREND
+        res2 = clf.classify(bear_snaps)
+        assert res2.regime_label == "BULLISH_TREND"
+        assert res2.metrics["raw_regime_label"] == "BEARISH_TREND"
+        assert res2.metrics["debounced"] is True
+        assert res2.metrics["candidate_count"] == 1
+
+        # 3. Second bearish tick — debounced: holds BULLISH_TREND
+        res3 = clf.classify(bear_snaps)
+        assert res3.regime_label == "BULLISH_TREND"
+        assert res3.metrics["debounced"] is True
+        assert res3.metrics["candidate_count"] == 2
+
+        # 4. Third consecutive bearish tick — switch confirmed to BEARISH_TREND
+        res4 = clf.classify(bear_snaps)
+        assert res4.regime_label == "BEARISH_TREND"
+        assert res4.metrics["debounced"] is False
+        assert res4.metrics["candidate_count"] == 0
+
+    def test_regime_debounce_glitch_resets_candidate(self) -> None:
+        bull_snaps = self._make_snapshots(
+            n=6, ema9=110.0, ema21=105.0, ema50=100.0, last_close=115.0, vwap_val=112.0, atr_pct=0.8
+        )
+        bear_snaps = self._make_snapshots(
+            n=6, ema9=90.0, ema21=95.0, ema50=100.0, last_close=85.0, vwap_val=92.0, atr_pct=0.8
+        )
+
+        clf = RegimeClassifier(debounce_n=3)
+        clf.classify(bull_snaps)
+
+        # 2 bearish ticks
+        clf.classify(bear_snaps)
+        res_bear2 = clf.classify(bear_snaps)
+        assert res_bear2.metrics["candidate_count"] == 2
+        assert res_bear2.regime_label == "BULLISH_TREND"
+
+        # 1 tick returns to confirmed BULLISH_TREND -> resets candidate counter
+        res_reset = clf.classify(bull_snaps)
+        assert res_reset.regime_label == "BULLISH_TREND"
+        assert res_reset.metrics["candidate_count"] == 0
+        assert res_reset.metrics["candidate_regime"] is None
+
+        # Next bearish tick starts over at count 1
+        res_bear_again = clf.classify(bear_snaps)
+        assert res_bear_again.regime_label == "BULLISH_TREND"
+        assert res_bear_again.metrics["candidate_count"] == 1
+
+    def test_regime_debounce_independent_per_symbol(self) -> None:
+        bull_snaps = self._make_snapshots(
+            n=1, ema9=110.0, ema21=105.0, ema50=100.0, last_close=115.0, vwap_val=112.0, atr_pct=0.8
+        )
+        bear_snaps = self._make_snapshots(
+            n=1, ema9=90.0, ema21=95.0, ema50=100.0, last_close=85.0, vwap_val=92.0, atr_pct=0.8
+        )
+
+        clf = RegimeClassifier(debounce_n=3)
+
+        # RELIANCE is bullish
+        res_rel = clf.classify(bull_snaps, symbol="RELIANCE")
+        assert res_rel.regime_label == "BULLISH_TREND"
+        assert res_rel.symbol == "RELIANCE"
+
+        # INFY is bearish
+        res_infy = clf.classify(bear_snaps, symbol="INFY")
+        assert res_infy.regime_label == "BEARISH_TREND"
+        assert res_infy.symbol == "INFY"
+
+        # They have independent states and do not interfere
+        res_rel2 = clf.classify(bull_snaps, symbol="RELIANCE")
+        assert res_rel2.regime_label == "BULLISH_TREND"
+
+    def test_regime_snapshot_serialization_with_symbol(self) -> None:
+        snap = RegimeSnapshot(
+            ts="2026-11-12T10:00:00Z",
+            regime_label="BULLISH_TREND",
+            volatility_regime="LOW_VOL",
+            trend_regime="TRENDING_UP",
+            metrics={"test": 1},
+            symbol="HDFCBANK",
+        )
+        d = snap.to_dict()
+        assert d["symbol"] == "HDFCBANK"
+
+        restored = RegimeSnapshot.from_dict(d)
+        assert restored.symbol == "HDFCBANK"
+        assert restored.regime_label == "BULLISH_TREND"
+
+        # Backwards compatibility when symbol missing in dict
+        del d["symbol"]
+        restored_legacy = RegimeSnapshot.from_dict(d)
+        assert restored_legacy.symbol is None
+
 
 # ─── 3. Sector ranker — whitelist enforcement ─────────────────────────────────
 

@@ -50,10 +50,18 @@ async def test_scheduler_run_and_stop_off_market():
     scheduler = PostMarketScheduler(mock_orchestrator)
 
     sleep_count = 0
+    # Fixed post-market time: Tuesday 2026-11-24 16:00 IST (past 15:45 run_time, not market hours)
+    # This makes the test time-independent: the scheduler proceeds past the guard on first iteration.
+    fixed_now = datetime(2026, 11, 24, 16, 0, 0, tzinfo=IST)
 
     with patch("core.learner.scheduler.is_market_open", return_value=False), patch(
+        "core.learner.scheduler.datetime"
+    ) as mock_dt, patch(
         "core.learner.scheduler.asyncio.sleep", new_callable=AsyncMock
-    ) as mock_sleep:
+    ) as mock_sleep, patch.object(
+        scheduler, "_verify_session_complete", new_callable=AsyncMock, return_value=True
+    ):
+        mock_dt.now.return_value = fixed_now
 
         def side_effect(_duration):
             nonlocal sleep_count
@@ -64,5 +72,5 @@ async def test_scheduler_run_and_stop_off_market():
         mock_sleep.side_effect = side_effect
         await scheduler.run()
 
-    assert mock_orchestrator.run_once.called
-    assert mock_orchestrator.run_idle_backtest_sweep.called
+    assert mock_orchestrator.run_once.called, "run_once must be called in off-market post-run-time"
+    assert mock_orchestrator.run_idle_backtest_sweep.called, "idle sweep must be called after run_once"

@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+ARG GIT_SHA=unknown
+LABEL build.git-sha=${GIT_SHA}
+
 # Run as non-root
 RUN groupadd -r macros && useradd -r -g macros -u 1000 macros
 
@@ -16,7 +19,6 @@ COPY risk_guard/ ./risk_guard/
 COPY exec/ ./exec/
 COPY kronos/ ./kronos/
 COPY utils/ ./utils/
-COPY scripts/ ./scripts/
 COPY alembic.ini ./
 COPY migrations/ ./migrations/
 COPY config.py ./

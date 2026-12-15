@@ -1,5 +1,5 @@
 # Profiles:
-#   core   — core trading engine, risk-guard, exec, dashboard
+#   core   — core trading engine, risk-guard, exec, dashboard, upstox-ip-cron
 #   login  — upstox headless login container (run on demand)
 #   kronos — optional ML signal (CPU/RAM heavy)
 
@@ -10,6 +10,7 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+  login_state:    # persists daily flag + token state across container restarts
   config_vol:
     driver: local
     driver_opts:
@@ -78,14 +79,33 @@ services:
     profiles: [core]
     restart: unless-stopped
     user: "1000:1000"
-    env_file: .env
+    # NOTE: Do NOT use env_file: .env here — RISK_SIGNING_KEY must NEVER enter macros-core.
+    # All shared config vars are explicitly substituted from .env below.
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      LIVE_PHASE_L_CONFIRMED: ${LIVE_PHASE_L_CONFIRMED:-false}
+      INTRADAY_ENABLED: ${INTRADAY_ENABLED:-true}
+      MULTIDAY_ENABLED: ${MULTIDAY_ENABLED:-true}
+      CRYPTO_ENABLED: ${CRYPTO_ENABLED:-false}
+      KRONOS_SCORE_INFLUENCE_CAP: ${KRONOS_SCORE_INFLUENCE_CAP:-0.15}
+      ENTRY_CUTOFF_IST: ${ENTRY_CUTOFF_IST:-15:00}
+      INTRADAY_SQUAREOFF_IST: ${INTRADAY_SQUAREOFF_IST:-15:20}
+      POSITION_IDLE_CUTOFF_IST: ${POSITION_IDLE_CUTOFF_IST:-15:00}
+      STRATEGY_ORB_ENABLED: ${STRATEGY_ORB_ENABLED:-false}
+      STRATEGY_VWAP_PULLBACK_ENABLED: ${STRATEGY_VWAP_PULLBACK_ENABLED:-true}
+      STRATEGY_GAP_AND_GO_ENABLED: ${STRATEGY_GAP_AND_GO_ENABLED:-false}
+      STRATEGY_SECTOR_RS_ENABLED: ${STRATEGY_SECTOR_RS_ENABLED:-false}
+      STRATEGY_SQUEEZE_BREAKOUT_ENABLED: ${STRATEGY_SQUEEZE_BREAKOUT_ENABLED:-false}
+      STRATEGY_MEAN_REVERSION_ENABLED: ${STRATEGY_MEAN_REVERSION_ENABLED:-true}
+      STRATEGY_DONCHIAN_BREAKOUT_ENABLED: ${STRATEGY_DONCHIAN_BREAKOUT_ENABLED:-true}
+      STRATEGY_MOMENTUM_ENABLED: ${STRATEGY_MOMENTUM_ENABLED:-true}
+      STRATEGY_BREAKOUT_ENABLED: ${STRATEGY_BREAKOUT_ENABLED:-true}
+      KRONOS_ENABLED: ${KRONOS_ENABLED:-false}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
-      RISK_SIGNING_KEY: ""
       RISK_GUARD_URL: http://risk-guard:8000
       START_CAPITAL_INR: ${START_CAPITAL_INR:-10000.0}
       DAILY_LOSS_LIMIT_INR: ${DAILY_LOSS_LIMIT_INR:-1000.0}
@@ -114,11 +134,52 @@ services:
         condition: service_healthy
       risk-guard:
         condition: service_healthy
+      upstox-token-refresh:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-m", "core.health"]
       interval: 30s
       timeout: 10s
       retries: 3
+
+  # ── macros-learner ──────────────────────────────────────────────────────────
+  macros-learner:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    command: ["python", "-m", "core.learner.main"]
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "core.learner.health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2048M
 
   # ── risk-guard ───────────────────────────────────────────────────────────────
   risk-guard:
@@ -132,6 +193,17 @@ services:
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      STRATEGY_ORB_ENABLED: ${STRATEGY_ORB_ENABLED:-false}
+      STRATEGY_VWAP_PULLBACK_ENABLED: ${STRATEGY_VWAP_PULLBACK_ENABLED:-true}
+      STRATEGY_GAP_AND_GO_ENABLED: ${STRATEGY_GAP_AND_GO_ENABLED:-false}
+      STRATEGY_SECTOR_RS_ENABLED: ${STRATEGY_SECTOR_RS_ENABLED:-false}
+      STRATEGY_SQUEEZE_BREAKOUT_ENABLED: ${STRATEGY_SQUEEZE_BREAKOUT_ENABLED:-false}
+      STRATEGY_MEAN_REVERSION_ENABLED: ${STRATEGY_MEAN_REVERSION_ENABLED:-true}
+      STRATEGY_DONCHIAN_BREAKOUT_ENABLED: ${STRATEGY_DONCHIAN_BREAKOUT_ENABLED:-true}
+      STRATEGY_MOMENTUM_ENABLED: ${STRATEGY_MOMENTUM_ENABLED:-true}
+      STRATEGY_BREAKOUT_ENABLED: ${STRATEGY_BREAKOUT_ENABLED:-true}
+      KRONOS_ENABLED: ${KRONOS_ENABLED:-false}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -168,6 +240,17 @@ services:
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      STRATEGY_ORB_ENABLED: ${STRATEGY_ORB_ENABLED:-false}
+      STRATEGY_VWAP_PULLBACK_ENABLED: ${STRATEGY_VWAP_PULLBACK_ENABLED:-true}
+      STRATEGY_GAP_AND_GO_ENABLED: ${STRATEGY_GAP_AND_GO_ENABLED:-false}
+      STRATEGY_SECTOR_RS_ENABLED: ${STRATEGY_SECTOR_RS_ENABLED:-false}
+      STRATEGY_SQUEEZE_BREAKOUT_ENABLED: ${STRATEGY_SQUEEZE_BREAKOUT_ENABLED:-false}
+      STRATEGY_MEAN_REVERSION_ENABLED: ${STRATEGY_MEAN_REVERSION_ENABLED:-true}
+      STRATEGY_DONCHIAN_BREAKOUT_ENABLED: ${STRATEGY_DONCHIAN_BREAKOUT_ENABLED:-true}
+      STRATEGY_MOMENTUM_ENABLED: ${STRATEGY_MOMENTUM_ENABLED:-true}
+      STRATEGY_BREAKOUT_ENABLED: ${STRATEGY_BREAKOUT_ENABLED:-true}
+      KRONOS_ENABLED: ${KRONOS_ENABLED:-false}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -185,6 +268,8 @@ services:
       redis:
         condition: service_healthy
       risk-guard:
+        condition: service_healthy
+      upstox-token-refresh:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-m", "exec.health"]
@@ -204,6 +289,17 @@ services:
     environment:
       TZ: Asia/Kolkata
       MACROS_ENV: ${MACROS_ENV:-paper}
+      LIVE_TRADING_ARMED: ${LIVE_TRADING_ARMED:-false}
+      STRATEGY_ORB_ENABLED: ${STRATEGY_ORB_ENABLED:-false}
+      STRATEGY_VWAP_PULLBACK_ENABLED: ${STRATEGY_VWAP_PULLBACK_ENABLED:-true}
+      STRATEGY_GAP_AND_GO_ENABLED: ${STRATEGY_GAP_AND_GO_ENABLED:-false}
+      STRATEGY_SECTOR_RS_ENABLED: ${STRATEGY_SECTOR_RS_ENABLED:-false}
+      STRATEGY_SQUEEZE_BREAKOUT_ENABLED: ${STRATEGY_SQUEEZE_BREAKOUT_ENABLED:-false}
+      STRATEGY_MEAN_REVERSION_ENABLED: ${STRATEGY_MEAN_REVERSION_ENABLED:-true}
+      STRATEGY_DONCHIAN_BREAKOUT_ENABLED: ${STRATEGY_DONCHIAN_BREAKOUT_ENABLED:-true}
+      STRATEGY_MOMENTUM_ENABLED: ${STRATEGY_MOMENTUM_ENABLED:-true}
+      STRATEGY_BREAKOUT_ENABLED: ${STRATEGY_BREAKOUT_ENABLED:-true}
+      KRONOS_ENABLED: ${KRONOS_ENABLED:-false}
       DATABASE_URL: ${DATABASE_URL}
       REDIS_URL: ${REDIS_URL}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -254,6 +350,100 @@ services:
       redis:
         condition: service_healthy
 
+  # ── upstox-token-refresh (daily OAuth token, runs at startup + 08:30 IST) ───
+  upstox-token-refresh:
+    build:
+      context: .
+      dockerfile: login/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      DATABASE_URL: ${DATABASE_URL}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_MOBILE: ${UPSTOX_MOBILE}
+      UPSTOX_PIN: ${UPSTOX_PIN}
+      UPSTOX_TOTP_SECRET: ${UPSTOX_TOTP_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      MACROS_ENV: ${MACROS_ENV:-paper}
+      LOGIN_STATE_DIR: /app/login_state   # points to named volume
+    volumes:
+      # Writable bind-mount so set_key() can persist the token back to host .env
+      - type: bind
+        source: ./.env
+        target: /app/.env
+      # Named volume so the daily flag file persists across container restarts
+      - login_state:/app/login_state
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "login.token_cron"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "login.token_cron", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12         # up to 3 min for Selenium login to finish
+      start_period: 10s
+
+  # ── upstox-ip-cron (weekly Monday auto IP updater) ───────────────────────────
+  upstox-ip-cron:
+    build:
+      context: .
+      dockerfile: login/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      UPSTOX_API_KEY: ${UPSTOX_API_KEY}
+      UPSTOX_SECRET: ${UPSTOX_SECRET}
+      UPSTOX_MOBILE: ${UPSTOX_MOBILE}
+      UPSTOX_PIN: ${UPSTOX_PIN}
+      UPSTOX_TOTP_SECRET: ${UPSTOX_TOTP_SECRET}
+      UPSTOX_WHITELISTED_IP: ${UPSTOX_WHITELISTED_IP}
+      DATABASE_URL: ${DATABASE_URL}
+      MACROS_ENV: ${MACROS_ENV:-paper}
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "login.ip_cron"]
+
+  # ── exec-watchdog (external monitor for macros-exec heartbeat) ───────────────
+  exec-watchdog:
+    build:
+      context: .
+      dockerfile: exec/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
+      REDIS_URL: ${REDIS_URL}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "-u", "-m", "exec.watchdog", "--loop", "--interval", "30", "--max-age", "120"]
+
   # ── kronos (optional ML signal) ──────────────────────────────────────────────
   kronos:
     build:
@@ -281,3 +471,41 @@ services:
         condition: service_healthy
       risk-guard:
         condition: service_healthy
+
+  # ── test-runner (Profile: test) ──────────────────────────────────────────────
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    profiles: [test]
+    environment:
+      MACROS_ENV: paper
+      DATABASE_URL: postgresql+psycopg://macros:${POSTGRES_PASSWORD}@postgres:5432/macros_test
+      TEST_DATABASE_URL: postgresql+psycopg://macros:${POSTGRES_PASSWORD}@postgres:5432/macros_test
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      TEST_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      RISK_SIGNING_KEY: ${RISK_SIGNING_KEY}
+      START_CAPITAL_INR: "10000.0"
+      DAILY_LOSS_LIMIT_INR: "1000.0"
+      EQUITY_FLOOR_INR: "8000.0"
+    volumes:
+      - ./tests:/app/tests:ro
+      - ./scripts:/app/scripts:ro
+      - ./eval:/app/eval:ro
+      - ./dashboard:/app/dashboard:ro
+      - ./pine:/app/pine:ro
+      - ./docs:/app/docs:ro
+      - ../docs:/docs:ro
+      - ../brain:/brain:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - config_vol:/app/config:ro
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "pytest", "tests", "-p", "no:cacheprovider", "--tb=short", "--no-cov", "-rs", "-q"]

@@ -39,7 +39,9 @@ DEFAULT_REDIRECT_URI = "http://127.0.0.1"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-FLAG_FILE_PATH = PROJECT_ROOT / "upstox_login.flag"
+# Allow overriding flag dir via env var so Docker named-volume mount works
+_FLAG_DIR = Path(os.environ.get("LOGIN_STATE_DIR", str(PROJECT_ROOT)))
+FLAG_FILE_PATH = _FLAG_DIR / "upstox_login.flag"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
 
@@ -81,7 +83,7 @@ def get_redis_client() -> redis.Redis:
     """Initialize authenticated Redis client."""
     redis_url = settings.REDIS_URL.get_secret_value()
     if not redis_url:
-        redis_url = "redis://:REDACTED_REDIS_PW@redis:6379/0"
+        redis_url = "redis://redis:6379/0"
     return redis.from_url(redis_url, decode_responses=True)
 
 
@@ -225,20 +227,31 @@ def run_login(paper_mode_fallback: bool = True) -> str:
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--disable-gpu")
+        options.add_argument("--user-data-dir=/tmp/chrome-user-data")
         options.add_argument("--window-size=1920,1080")
+
+        import shutil
+        sys_driver = shutil.which("chromedriver") or ("/usr/bin/chromedriver" if os.path.exists("/usr/bin/chromedriver") else None)
+        sys_chrome = shutil.which("chromium") or shutil.which("chromium-browser") or ("/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None)
+
+        if sys_chrome:
+            options.binary_location = sys_chrome
+
+        service = None
+        if sys_driver:
+            service = Service(executable_path=sys_driver)
+        else:
+            try:
+                from webdriver_manager.chrome import ChromeDriverManager
+                service = Service(ChromeDriverManager().install())
+            except Exception as dm_err:
+                logger.debug("ChromeDriverManager not used or failed: %s; using default service.", dm_err)
+                service = None
 
         auth_url = (
             f"{UPSTOX_AUTH_BASE_URL}?response_type=code"
             f"&client_id={api_key}&redirect_uri={DEFAULT_REDIRECT_URI}"
         )
-
-        service = None
-        try:
-            from webdriver_manager.chrome import ChromeDriverManager
-            service = Service(ChromeDriverManager().install())
-        except Exception as dm_err:
-            logger.debug("ChromeDriverManager not used or failed: %s; using default service.", dm_err)
-            service = None
 
         logger.info("Initializing Chromium headless driver...")
         driver = webdriver.Chrome(service=service, options=options) if service else webdriver.Chrome(options=options)
@@ -330,11 +343,9 @@ def run_login(paper_mode_fallback: bool = True) -> str:
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format='{"ts": "%(asctime)s", "lvl": "%(levelname)s", "svc": "upstox-login", "msg": "%(message)s"}',
-        stream=sys.stdout,
-    )
+    from utils.logging_filter import configure_logging_redaction
+
+    configure_logging_redaction(service_name="upstox-login")
     try:
         run_login()
         logger.info("Upstox login completed successfully.")

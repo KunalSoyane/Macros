@@ -6,9 +6,9 @@ exec/fees.py — Config-driven fee model and generic cost gate matching exchange
 
 Profiles:
 1. equity_intraday (Upstox):
-   - Brokerage: min(₹20, 0.1% per leg)
+   - Brokerage: min(₹20, 0.06% per leg; cap binds at ₹33,333.33)
    - STT: 0.025% on sell leg
-   - Exchange turnover charge (NSE): 0.00345% per side
+   - Exchange turnover charge (NSE): 0.00307% per side (incl. IPFT)
    - SEBI turnover charge: ₹10 per crore (0.0001%) per side
    - Stamp duty: 0.003% on buy leg
    - GST: 18% on (Brokerage + Exchange + SEBI)
@@ -173,13 +173,13 @@ def calculate_round_trip_fees(
         )
 
     # Default: equity_intraday (MIS)
-    brokerage_buy = min(20.0, 0.001 * buy_turnover)
-    brokerage_sell = min(20.0, 0.001 * sell_turnover)
+    brokerage_buy = min(20.0, 0.0006 * buy_turnover)
+    brokerage_sell = min(20.0, 0.0006 * sell_turnover)
     total_brokerage = brokerage_buy + brokerage_sell
 
     stt = 0.00025 * sell_turnover
     total_turnover = buy_turnover + sell_turnover
-    exchange_charges = 0.0000345 * total_turnover
+    exchange_charges = 0.0000307 * total_turnover
     sebi_charges = 0.000001 * total_turnover
     stamp_duty = 0.00003 * buy_turnover
     dp_charges = 0.0
@@ -259,8 +259,8 @@ def calculate_single_leg_fee(
         return round(total, 2)
 
     # Intraday MIS
-    brokerage = min(20.0, 0.001 * turnover)
-    exchange = 0.0000345 * turnover
+    brokerage = min(20.0, 0.0006 * turnover)
+    exchange = 0.0000307 * turnover
     sebi = 0.000001 * turnover
     gst = 0.18 * (brokerage + exchange + sebi)
     stt = 0.00025 * turnover if is_sell else 0.0

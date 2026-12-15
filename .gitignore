@@ -1,6 +1,8 @@
 # Root .gitignore
 .env
 .env.*
+!.env.example
+!macros/.env.example
 *.secret
 macros/.env
 __pycache__/
@@ -11,3 +13,8 @@ venv/
 .coverage
 .coverage.*
 *.log
+
+brain/
+/docs/
+graphify/
+graphify-out/

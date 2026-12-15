@@ -66,31 +66,38 @@
 
 Every 5 minutes during trading hours, Macros runs an autonomous end-to-end evaluation cycle:
 
-1. **Scheduler tick:** The 5-minute cycle triggers; position monitor runs every 30 seconds; sector evaluation runs every 30 minutes.
-2. **Data ingestion:** Candles are pulled from Upstox (NSE/BSE) or CoinDCX (crypto), validated for staleness, gaps, and outliers, resampled to 5-minute bars, and stored in PostgreSQL and Redis.
-3. **Regime & sector selection:** Market regime is classified (trending, ranging, volatile, or risk-off); the sector ranker selects today's focus sector; the screener filters top symbols by liquidity and affordability.
-4. **Research enrichment:** RSS feeds, notices, and macroeconomic calendars are parsed; LLMs produce bounded scores (-0.20 to +0.20 max confidence impact); no-trade event windows are marked.
-5. **Strategy generation:** Seven built-in strategies — Opening Range Breakout (ORB), VWAP Pullback, Gap-and-Go, Sector Relative Strength, Squeeze Breakout, Mean Reversion, and Donchian Channel Breakout — emit up to 5 trade proposals with entry, SL, TP, and requested position sizing. Each strategy is independently enable/disable-able via environment flags.
-6. **Critique & allocation:** A devil's-advocate agent inspects counterarguments and applies bounded confidence penalties; the allocator filters out negative-edge ideas and selects the top 2 proposals.
-7. **Risk-guard vetting:** The isolated `risk-guard` checks hard caps (daily loss, equity floor, single-trade risk, sector budget, leverage). It shrinks size before blocking, or rejects with a documented reason. Approved orders are cryptographically signed with HMAC-SHA256.
-8. **Execution:** The execution service verifies the HMAC signature and submits orders to the PaperBroker ledger (live routing stays disabled).
-9. **Position monitor:** Runs every 30 seconds to trail stops, manage TP/SL exits, enforce the 15:00 IST entry cutoff, and trigger the 15:20 IST intraday square-off.
-10. **Learner update:** Post-trade attribution updates parameter weights within fixed bounds, rolling back automatically if performance declines, and posting daily logs to Discord.
+1. **Scheduler tick:** The 5-minute cycle triggers in `macros-core`; position monitor runs every 30 seconds in `macros-exec`; sector evaluation runs every 30 minutes; session finalizer runs at ~15:32 IST; learner post-market cycle runs at 15:45 IST in `macros-learner`.
+2. **Data ingestion & raw persistence:** Real 1-minute completed candles are pulled from Upstox (NSE/BSE) or CoinDCX (crypto), validated, and persisted directly to PostgreSQL (`candles` table) with per-symbol in-memory high-water marks. Bars are resampled to 5-minute (or 15-minute) intervals and published to Redis. Data feed failures $\ge 50\%$ trigger a feed freeze (`macros:freeze:data_feed`), auto-cleared after 2 consecutive healthy cycles.
+3. **Fee-viability pre-screening:** Screened candidates pass the `check_fee_viability()` cost gate before strategy execution. Applies a risk-capped cost model with tick-snapping, worst-case fill sizing (entry $+ 0.05\%$ slippage, SL $- 0.05\%$ slippage), and exact statutory charges. All evaluations are logged to `viability_observations`.
+4. **Regime & sector selection:** Market regime is classified (trending, ranging, volatile, or risk-off); the sector ranker selects today's focus sector; the screener filters top symbols by liquidity and affordability.
+5. **Strategy generation:** Seven built-in strategies — Opening Range Breakout (ORB), VWAP Pullback, Gap-and-Go, Sector Relative Strength, Squeeze Breakout, Mean Reversion, and Donchian Channel Breakout — emit up to 5 trade proposals with entry, SL, TP, and requested position sizing. Each strategy is independently toggleable via environment flags.
+6. **Research enrichment & Kronos signal:**
+   - Multi-source RSS feeds, notices, and macroeconomic calendars are parsed; LLMs produce bounded scores ($\pm 0.20$ max confidence impact via `LLM_SCORE_INFLUENCE_CAP`); devil's advocate applies critiques; no-trade event windows are marked.
+   - Per-symbol Kronos transformer predictions (`NeoQuasar/Kronos-mini`) are retrieved via `KronosClient`. Bounded deltas ($\pm 0.15$ max confidence impact via `KRONOS_SCORE_INFLUENCE_CAP`) are applied post-LLM enrichment via `apply_kronos_signal()`. Trade parameters remain strictly immutable (Security Gate 1).
+7. **Critique & allocation:** Proposals are ranked by `adjusted_confidence` descending. The allocator filters out negative-edge ideas (`edge_below_cost`) and selects the top 2 proposals. Research enrichments (including `kronos_signal` JSONB) and decisions are stored in PostgreSQL.
+8. **Risk-guard vetting:** The isolated `risk-guard` container checks hard caps (daily loss, equity floor, single-trade risk, sector budget, leverage). It shrinks size before blocking, or rejects with a documented reason. Approved orders are cryptographically signed with HMAC-SHA256.
+9. **Execution & monitoring:** The execution service verifies the HMAC signature and submits orders to the PaperBroker ledger (live routing stays disabled). The position monitor runs every 30 seconds to trail stops, manage TP/SL exits, enforce the 15:00 IST entry cutoff, and trigger the 15:20 IST intraday square-off.
+10. **Session finalizer & learner update:**
+    - At ~15:32 IST, the session finalizer validates the day's full 1m series across all symbols and writes a `session_finalized` DB marker.
+    - Post-market at 15:45 IST, `macros-learner` triggers upon detecting `session_finalized`. It resolves shadow proposals, updates empirical-Bayes bandit priors, runs the grid optimizer, checks dual-gate rollback, and commits versioned parameters.
 
 ```mermaid
 flowchart TD
-    A[Scheduler 5m Tick] --> B[Data Agent: Ingest & Validate Candles]
-    B --> C[Regime Classifier & Sector Screener]
-    C --> D[Research Agent: News & Macro Windows]
+    A[Scheduler 5m Tick] --> B[Data Agent: Ingest 1m Candles & Persist with HWM]
+    B --> C[Fee-Viability Pre-Screen Gate & Observations]
+    C --> D[Regime Classifier & Sector Screener]
     D --> E[Strategy Plugins: 5 Proposals Generated]
-    E --> F[Devil's Advocate & Allocator: Top 2 Selected]
-    F --> G{Risk-Guard: Hard Caps & Veto}
-    G -- Veto / Reject --> H[Audit Log: Store Rejection Reason]
-    G -- Approve / Shrink --> I[HMAC Signer: Cryptographic Approval]
-    I --> J[Execution Service: Verify Signature]
-    J --> K[Paper Broker: Execute & Apply SEBI Fees]
-    K --> L[Position Monitor 30s: Trailing SL & 15:20 Square-off]
-    L --> M[Learner: Bounded Tuning & Auto-Rollback]
+    E --> F[LLM Research Enrichment & Devil's Advocate]
+    F --> G[Kronos Transformer Signal: ±0.15 Bounded Delta]
+    G --> H[Proposal Allocator: Top 2 Selected]
+    H --> I{Risk-Guard: Hard Caps & Veto}
+    I -- Veto / Reject --> J[Audit Log: Store Rejection Reason]
+    I -- Approve / Shrink --> K[HMAC Signer: Cryptographic Approval]
+    K --> L[Execution Service: Verify Signature]
+    L --> M[Paper Broker: Execute & Apply SEBI Fees]
+    M --> N[Position Monitor 30s: Trailing SL & 15:20 Square-off]
+    N --> O[Session Finalizer 15:32 IST: Validate & Write session_finalized]
+    O --> P[Macros-Learner 15:45 IST: Bounded Tuning & Auto-Rollback]
 ```
 
 ---
@@ -105,13 +112,15 @@ Macros is designed as a modular monolith with an intentionally isolated risk ser
 
 | Component | Service Name | Responsibility | Trust Level |
 |---|---|---|---|
-| **Core Monolith** | `macros-core` | Scheduler, candle normalization, regime detection, research, strategies, allocator, learner. | Strategy & LLM code; holds **no** broker keys or signing secrets. |
+| **Core Monolith** | `macros-core` | Scheduler, candle ingestion, 1m raw persistence, regime detection, screener, fee-viability gate, research, Kronos signal client, strategies, allocator. | Strategy, ML & LLM code; holds **no** broker keys or signing secrets. |
 | **Risk Guard** | `risk-guard` | Independent deterministic process. Verifies loss caps, equity floor, position size; signs valid orders via HMAC. | High; isolated container; read-only config mount; no LLM. |
 | **Execution** | `macros-exec` | Signature verification, PaperBroker simulation, fee/slippage ledger, 30s position monitor. | Holds paper broker state; enforces signature validity before fill. |
+| **Self-Tuning Learner** | `macros-learner` | Post-market scheduler (15:45 IST), empirical-Bayes bandit, shadow resolution, grid optimizer, dual-gate rollback, idle backtest sweep. | Isolated learner process; reads `session_finalized` DB row; writes versioned parameters to PostgreSQL. |
+| **Kronos ML Microservice** | `kronos` | FastAPI prediction service hosting `NeoQuasar/Kronos-mini` transformer model. Optional container (`profiles: [kronos]`); in-process fallback runs automatically inside `macros-core` when offline. | Advisory signal only; zero broker credentials; non-root user; 3G memory limit. |
 | **Dashboard** | `dashboard` | Local desktop console (FastAPI + Jinja2) bound strictly to `127.0.0.1:8080`. Argon2id auth + step-up. | Read-only database access; pause/panic controls require CSRF. |
 | **Login Agent** | `upstox-login` | On-demand headless Selenium container for daily Upstox OAuth + TOTP login. | Isolated credentials; writes daily token to Redis with EOD TTL. |
-| **Database** | `postgres` | PostgreSQL 16 database storing candles, proposals, orders, trades, and append-only audit trail. | Internal network only; no host ports exposed. |
-| **Cache & Bus** | `redis` | Redis 7 cache storing latest ticks, session tokens, rate limits, and the global kill-switch flag. | Internal network only; password authenticated. |
+| **Database** | `postgres` | PostgreSQL 16 database storing raw 1m candles, proposals, enrichments, viability observations, session markers, orders, trades, and append-only audit trail. | Internal network only; no host ports exposed. |
+| **Cache & Bus** | `redis` | Redis 7 cache storing latest ticks, resampled candles, session tokens, rate limits, and the global kill-switch flag. | Internal network only; password authenticated. |
 
 ---
 
@@ -136,11 +145,14 @@ For detailed security analyses, consult the [Threat Model](brain/security/threat
 
 ### 1. Data & Signal Layer
 - [x] Multi-source candle ingestion (Upstox NSE/BSE + CoinDCX crypto) *(Phase 1)*
-- [x] Strict candle validation (outliers, zero/negative bounds, timestamp alignment, 5-minute resampler) *(Phase 1)*
+- [x] Raw 1-minute candle persistence to PostgreSQL with in-memory high-water marks and lazy instrument cache *(Phase 1 & Data Overhaul)*
+- [x] Post-market session finalizer (~15:32 IST) validating daily series continuity, OHLC sanity, and writing `session_finalized` markers *(Data Overhaul)*
+- [x] Strict candle validation (outliers, zero/negative bounds, timestamp alignment, 5-minute / 15-minute resampler) *(Phase 1)*
 - [x] Market regime classification (Trend, Range, High Volatility, Risk-Off) *(Phase 3)*
 - [x] Sector ranker with configurable re-evaluation interval (default 30m) *(Phase 3)*
-- [x] Multi-source research parser with free LLM router (Gemini, Groq, OpenRouter) *(Phase 5)*
-- [x] Optional Kronos mini/small transformer signal integration *(Phase 10)*
+- [x] Risk-capped fee-viability pre-screen gate with worst-case fill sizing and `viability_observations` tracking *(Viability Remodel)*
+- [x] Multi-source research parser with free LLM router (Gemini, Groq, OpenRouter) and devil's advocate critique *(Phase 5)*
+- [x] Active Kronos transformer prediction engine integration (`NeoQuasar/Kronos-mini`) with independent $\pm 0.15$ confidence cap and Security Gate 1 invariant preservation *(Phase 10)*
 
 ### 2. Decision Layer
 - [x] Pluggable strategy framework with **7 built-in self-tuning strategies** (see below) *(Phases 4 & Self-Tuning)*
@@ -148,14 +160,14 @@ For detailed security analyses, consult the [Threat Model](brain/security/threat
 - [x] Adversarial devil's-advocate review with penalty bounding *(Phase 5)*
 - [x] Correlated sector risk budgeting and capital allocator (5 proposals $\rightarrow$ top 2 selected) *(Phase 4)*
 - [x] Declarative Pine Script v5 import and translation engine *(Phase 11)*
-- [x] Multi-armed Thompson-sampling bandit with equal-weight initialization and promotion gate *(Self-Tuning)*
+- [x] Multi-armed Thompson-sampling bandit with empirical-Bayes hyper-priors and promotion gate *(Self-Tuning)*
 
 ### 3. Execution Layer
 - [x] Deterministic `risk-guard` container with shrink-before-reject mechanics *(Phase 2)*
 - [x] SEBI-compliant order rate limiter and tick/lot size enforcement *(Phase 2)*
 - [x] Full Indian fee and tax calculation engine with realistic slippage *(Phase 2)*
 - [x] Continuous 30-second position monitor with trailing stops and 15:20 square-off *(Phase 2)*
-- [x] Multi-day delivery (CNC) and CoinDCX leveraged crypto margin trading *(Phase 9)*
+- [x] Multi-day delivery (CNC) and CoinDCX leveraged crypto margin trading with strict USD/INR rate guard *(Phase 9 & Crypto Provenance)*
 - [ ] Live exchange connectors and automated broker routing *(Phase L — Deferred)*
 
 ### 4. Oversight & Learning
@@ -163,7 +175,9 @@ For detailed security analyses, consult the [Threat Model](brain/security/threat
 - [x] Discord notification webhook and owner-authenticated remote pause/panic commands *(Phase 6)*
 - [x] Event-driven walk-forward backtester sharing identical cost and fill logic *(Phase 7)*
 - [x] Multi-armed bandit strategy weighting and confidence calibration *(Phase 8)*
-- [x] Automated parameter rollback on performance degradation *(Phase 8)*
+- [x] Discrete 12-pair grid optimizer with one-change-per-run rule *(Self-Tuning)*
+- [x] Dual-gate automated parameter rollback on performance degradation *(Self-Tuning)*
+- [x] PostMarketScheduler gating on `session_finalized` with attempt/superseded semantics *(Data Overhaul)*
 - [x] Multi-day paper evaluation orchestrator and automated daily reporting *(Phase 12)*
 
 ---

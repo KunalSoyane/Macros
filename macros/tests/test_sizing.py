@@ -151,12 +151,12 @@ class TestSizingProposal:
         assert res_b.notional == 2500.0
         assert res_b.risk_inr == 27.5
 
-        # Check fees for round trip 2,500 buy & 2,500 sell
+        # Check fees for round trip 2,500 buy & 2,500 sell (B1 Upstox MIS 0.06% + 0.00307% exch)
         fee_result = calculate_round_trip_fees(res_a.notional, res_a.notional, "equity_intraday")
         total_fee = fee_result.total_fee
-        assert pytest.approx(6.81, abs=0.02) == total_fee
+        assert pytest.approx(4.43, abs=0.02) == total_fee
         cost_in_r = total_fee / res_a.risk_inr
-        assert pytest.approx(0.25, abs=0.01) == cost_in_r
+        assert pytest.approx(0.161, abs=0.01) == cost_in_r
 
     def test_product_notional_caps(self) -> None:
         equity = 1000.0
@@ -268,3 +268,31 @@ class TestSizingProposal:
         )
         assert res.requested_qty == 5
         assert res.rejection_reason is None
+
+    def test_loss_reduces_sized_qty(self) -> None:
+        """Item 7: Test that an accumulated loss (reduced equity) reduces the sized qty."""
+        entry = 2429.20
+        sl = 2410.00
+        # 1. Base capital = 10,000 INR
+        base_res = size_proposal(
+            side="BUY",
+            entry_price=entry,
+            sl=sl,
+            equity=10000.0,
+            max_risk_pct=2.0,
+            product="equity_intraday",
+        )
+        assert base_res.requested_qty > 0
+
+        # 2. Capital after 1,500 INR loss = 8,500 INR
+        loss_res = size_proposal(
+            side="BUY",
+            entry_price=entry,
+            sl=sl,
+            equity=8500.0,
+            max_risk_pct=2.0,
+            product="equity_intraday",
+        )
+        assert loss_res.requested_qty > 0
+        assert loss_res.requested_qty < base_res.requested_qty
+        assert loss_res.risk_inr < base_res.risk_inr

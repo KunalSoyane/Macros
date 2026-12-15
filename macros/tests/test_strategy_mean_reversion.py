@@ -126,15 +126,15 @@ class TestMeanReversionSignals:
 
     def test_z_not_extreme_enough_blocks(self) -> None:
         strategy = MeanReversionStrategy()
-        # z = -1.5 is inside [-2, 2]
-        snap = _make_snapshot(z_score_20=-1.5, rsi_2=5.0)
+        # z = -1.2 is inside [-1.5, 1.5]
+        snap = _make_snapshot(z_score_20=-1.2, rsi_2=5.0)
         regime = _make_regime("CHOPPY_RANGE")
         proposal = strategy.generate("TCS", snap, regime)
         assert proposal is None
 
     def test_rsi_not_extreme_enough_blocks(self) -> None:
         strategy = MeanReversionStrategy()
-        # rsi_2 = 25.0 (> 10.0)
+        # rsi_2 = 25.0 (> 20.0)
         snap = _make_snapshot(z_score_20=-2.5, rsi_2=25.0)
         regime = _make_regime("CHOPPY_RANGE")
         proposal = strategy.generate("TCS", snap, regime)
@@ -142,21 +142,28 @@ class TestMeanReversionSignals:
 
 
 class TestMeanReversionRegimeAndCrypto:
-    def test_adx_20_regime_gate_blocks(self) -> None:
-        """Regime gate: ADX >= 20.0 -> nothing."""
+    def test_adx_30_regime_gate_blocks(self) -> None:
+        """Regime gate: ADX >= 30.0 -> nothing."""
         strategy = MeanReversionStrategy()
-        snap = _make_snapshot(adx_14=22.0)
+        snap = _make_snapshot(adx_14=32.0)
         regime = _make_regime("CHOPPY_RANGE")
         proposal = strategy.generate("TCS", snap, regime)
         assert proposal is None
 
-    def test_trend_regimes_blocked(self) -> None:
-        strategy = MeanReversionStrategy()
-        snap = _make_snapshot(adx_14=15.0)
-        for trend_regime in ["BULLISH_TREND", "BEARISH_TREND", "HIGH_VOLATILITY", "RISK_OFF"]:
-            regime = _make_regime(trend_regime)
-            proposal = strategy.generate("TCS", snap, regime)
-            assert proposal is None
+    def test_disallowed_and_counter_trend_regimes_blocked(self) -> None:
+        strategy = MeanReversionStrategy(equity=25000.0)
+        # Disallowed volatility/risk-off regimes
+        snap_long = _make_snapshot(adx_14=15.0)
+        for bad_regime in ["HIGH_VOLATILITY", "RISK_OFF"]:
+            assert strategy.generate("TCS", snap_long, _make_regime(bad_regime)) is None
+
+        # Trend-aligned: BUY blocked in BEARISH_TREND, SELL blocked in BULLISH_TREND
+        assert strategy.generate("TCS", snap_long, _make_regime("BEARISH_TREND")) is None
+        assert strategy.generate("TCS", snap_long, _make_regime("BULLISH_TREND")) is not None
+
+        snap_short = _make_snapshot(last_close=100.0, sma_20=90.0, z_score_20=2.5, rsi_2=92.0, adx_14=15.0)
+        assert strategy.generate("TCS", snap_short, _make_regime("BULLISH_TREND")) is None
+        assert strategy.generate("TCS", snap_short, _make_regime("BEARISH_TREND")) is not None
 
     def test_crypto_blocked_when_fees_unset(self) -> None:
         from config import settings

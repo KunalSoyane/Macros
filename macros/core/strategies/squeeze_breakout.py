@@ -83,36 +83,50 @@ class SqueezeBreakoutStrategy(BaseStrategy):
         Evaluate Squeeze Breakout signal on symbol.
         Returns Proposal or None.
         """
+        self.last_reject = None
         is_crypto = is_crypto_symbol(symbol)
         product_profile = "crypto" if is_crypto else "equity_intraday"
 
         # 1. Trading mode gate
         if is_crypto:
             if settings is not None and not getattr(settings, "CRYPTO_ENABLED", False):
+                self.last_reject = "crypto_disabled"
                 return None
             if not is_crypto_fee_configured():
                 logger.warning("crypto_fees_unset: Skipping crypto proposal for %s", symbol)
+                self.last_reject = "crypto_fees_unset"
                 return None
         else:
             if settings is not None and not getattr(settings, "INTRADAY_ENABLED", True):
+                self.last_reject = "intraday_disabled"
                 return None
 
         # 2. Regime gate: trend only (ADX(14) > 25.0)
-        adx_val = getattr(snapshot, "adx_14", 0.0)
+        adx_val = snapshot.adx_14
+        if adx_val is None:
+            self.last_reject = "adx_none"
+            return None  # fail closed
         if adx_val <= self.adx_min:
+            self.last_reject = "adx_too_low"
             return None
 
         if regime.regime_label not in _TREND_REGIMES:
+            self.last_reject = "regime_not_trend"
             return None
 
         # 3. Volatility filter: daily ATR% >= daily_atr_min_pct
-        daily_atr_pct = getattr(snapshot, "daily_atr_pct", snapshot.atr_pct)
+        daily_atr_pct = snapshot.daily_atr_pct
+        if daily_atr_pct == 0.0:
+            self.last_reject = "daily_atr_zero"
+            return None  # fail closed: daily bars not supplied
         if daily_atr_pct < self.daily_atr_min_pct:
+            self.last_reject = "daily_atr_low"
             return None
 
         price = snapshot.last_close
         atr_val = snapshot.atr_14
         if price <= 0 or atr_val <= 0:
+            self.last_reject = "invalid_price_or_atr"
             return None
 
         # 4. Squeeze status check
@@ -124,13 +138,16 @@ class SqueezeBreakoutStrategy(BaseStrategy):
 
         # Still inside squeeze -> no breakout
         if is_squeeze:
+            self.last_reject = "still_in_squeeze"
             return None
         if bb_u > 0 and kelt_u > 0 and bb_l > 0 and kelt_l > 0:
             if bb_u < kelt_u and bb_l > kelt_l:
+                self.last_reject = "still_in_squeeze"
                 return None
 
         squeeze_released = getattr(snapshot, "squeeze_released", False)
         if not squeeze_released:
+            self.last_reject = "squeeze_not_released"
             return None
 
         momentum_12 = getattr(snapshot, "momentum_12", 0.0)
@@ -177,9 +194,11 @@ class SqueezeBreakoutStrategy(BaseStrategy):
             stop_dist = sl - entry_price
             tp = round(entry_price - self.rr_ratio * stop_dist, 2)
         else:
+            self.last_reject = "no_signal_condition"
             return None
 
         if stop_dist <= 0:
+            self.last_reject = "zero_stop_dist"
             return None
 
         # 6. Cost Gate & min_stop_pct check
@@ -192,10 +211,12 @@ class SqueezeBreakoutStrategy(BaseStrategy):
             )
         except Exception as exc:
             logger.warning("Cost gate check failed for %s: %s", symbol, exc)
+            self.last_reject = "cost_gate_exception"
             return None
 
         stop_pct = stop_dist / entry_price
         if not gate.passed or stop_pct < gate.min_stop_pct:
+            self.last_reject = "cost_gate_fail"
             return None
 
         # 7. Sizing
@@ -212,6 +233,7 @@ class SqueezeBreakoutStrategy(BaseStrategy):
         )
 
         if sizing.requested_qty <= 0:
+            self.last_reject = "zero_qty"
             return None
 
         # 8. Confidence: momentum strength + ADX strength [0.55, 0.90]

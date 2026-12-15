@@ -241,21 +241,22 @@ class TestCoinDCXKeyIsolation:
         assert isinstance(key_val, str)
         assert isinstance(secret_val, str)
 
-    def test_coindcx_client_synthetic_fallback_in_paper_mode(self) -> None:
+    def test_coindcx_client_raises_in_paper_mode_on_feed_error(self) -> None:
         """
-        CoinDCX public client must fall back to synthetic candles when network is unavailable.
-        In paper mode, fetching candles must ALWAYS succeed (no KeyError or AuthError).
+        Step 0: In paper mode, CoinDCX public client must raise typed CoinDCXFeedError
+        when network/feed is unavailable, rather than silently falling back to synthetic candles.
+        Synthetic candles are strictly restricted to MACROS_ENV=='dev'.
         """
-        from core.data.client_coindcx import CoinDCXDataClient
+        from core.data.client_coindcx import CoinDCXDataClient, CoinDCXFeedError
 
         client = CoinDCXDataClient()
         # Simulate network failure by patching httpx.Client.get to raise
         with mock.patch("httpx.Client.get", side_effect=Exception("network error")):
-            candles = client.fetch_candles(pair="B-BTC_USDT", symbol="BTCUSDT", limit=10)
+            with pytest.raises(CoinDCXFeedError) as exc_info:
+                client.fetch_candles(pair="B-BTC_USDT", symbol="BTCUSDT", limit=10)
 
-        # Synthetic fallback must produce candles without any key being sent
-        assert len(candles) > 0, "Synthetic fallback must return candles in paper mode"
-        assert all(c.source in ("coindcx_sim",) for c in candles)
+        assert exc_info.value.symbol == "BTCUSDT"
+        assert "network error" in exc_info.value.reason
 
     def test_no_auth_header_in_public_candle_request(self) -> None:
         """
@@ -272,7 +273,16 @@ class TestCoinDCXKeyIsolation:
             captured_requests.append({"url": url, "kwargs": kwargs})
             response = mock.Mock()
             response.status_code = 200
-            response.json.return_value = []  # Empty — triggers synthetic fallback
+            response.json.return_value = [
+                {
+                    "open": 91000.0,
+                    "high": 91100.0,
+                    "low": 90900.0,
+                    "close": 91050.0,
+                    "volume": 10.0,
+                    "time": 1700000000,
+                }
+            ]
             return response
 
         with mock.patch("httpx.Client.get", side_effect=mock_get):
@@ -382,7 +392,8 @@ class TestSquareOffImmunity:
 class TestCoinDCXFeeSchedule:
     """Phase 9: CoinDCX fee schedule: 0.2% maker/taker + 1% TDS on sell."""
 
-    def test_crypto_intraday_fees_buy(self) -> None:
+    @mock.patch("exec.fees.is_crypto_fee_configured", return_value=False)
+    def test_crypto_intraday_fees_buy(self, _mock_cfg: Any) -> None:
         """Buy leg: only 0.2% brokerage, no TDS."""
         breakdown = calculate_intraday_fees(
             buy_turnover=10000.0,
@@ -394,7 +405,8 @@ class TestCoinDCXFeeSchedule:
         assert breakdown.stt == 0.0   # TDS only on sell
         assert breakdown.total_fee == round(expected_brokerage, 4)
 
-    def test_crypto_intraday_fees_sell_includes_tds(self) -> None:
+    @mock.patch("exec.fees.is_crypto_fee_configured", return_value=False)
+    def test_crypto_intraday_fees_sell_includes_tds(self, _mock_cfg: Any) -> None:
         """Sell leg: 0.2% brokerage on sell_turnover + 1% TDS."""
         breakdown = calculate_intraday_fees(
             buy_turnover=0.0,
@@ -425,7 +437,8 @@ class TestCoinDCXFeeSchedule:
         fee_lower = calculate_single_leg_fee(5000.0, "SELL", segment="crypto")
         assert abs(fee_upper - fee_lower) < 0.001
 
-    def test_no_exchange_charges_gst_stamp_for_crypto(self) -> None:
+    @mock.patch("exec.fees.is_crypto_fee_configured", return_value=False)
+    def test_no_exchange_charges_gst_stamp_for_crypto(self, _mock_cfg: Any) -> None:
         """CoinDCX crypto has no exchange charges, GST, or stamp duty."""
         breakdown = calculate_intraday_fees(
             buy_turnover=50000.0,
@@ -545,14 +558,16 @@ class TestCNCDeliveryFeeSchedule:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestSyntheticCoinDCXCandles:
-    """Phase 9: Synthetic crypto candles must be realistic OHLCV data."""
+    """Phase 9 / Step 0: Synthetic crypto candles in dev mode must be realistic per-symbol OHLCV data."""
 
-    def test_btc_synthetic_candles_generated(self) -> None:
-        """CoinDCX client must generate BTC synthetic candles in paper mode."""
+    def test_btc_synthetic_candles_generated_in_dev_mode(self) -> None:
+        """CoinDCX client must generate BTC synthetic candles in dev mode only."""
         from core.data.client_coindcx import CoinDCXDataClient
 
         client = CoinDCXDataClient()
-        with mock.patch("httpx.Client.get", side_effect=Exception("simulated offline")):
+        mock_settings = mock.MagicMock(MACROS_ENV="dev")
+        with mock.patch("core.data.client_coindcx.settings", mock_settings), \
+             mock.patch("httpx.Client.get", side_effect=Exception("simulated offline")):
             candles = client.fetch_candles(symbol="BTCUSDT", limit=20)
 
         assert len(candles) >= 1
@@ -563,28 +578,37 @@ class TestSyntheticCoinDCXCandles:
             assert c.close > 0
             assert c.volume > 0
             assert c.symbol == "BTCUSDT"
+            assert c.source == "coindcx_dev_sim"
 
-    def test_eth_synthetic_candles_generated(self) -> None:
-        """CoinDCX client must generate ETH synthetic candles with different baseline price."""
+    def test_eth_synthetic_candles_generated_with_distinct_baseline(self) -> None:
+        """CoinDCX client must generate ETH synthetic candles with different baseline price than BTC."""
         from core.data.client_coindcx import CoinDCXDataClient
 
         client = CoinDCXDataClient()
-        with mock.patch("httpx.Client.get", side_effect=Exception("simulated offline")):
+        mock_settings = mock.MagicMock(MACROS_ENV="dev")
+        with mock.patch("core.data.client_coindcx.settings", mock_settings), \
+             mock.patch("httpx.Client.get", side_effect=Exception("simulated offline")):
             btc_candles = client.fetch_candles(symbol="BTCUSDT", limit=5)
             eth_candles = client.fetch_candles(symbol="ETHUSDT", limit=5)
 
         # BTC and ETH price ranges should differ significantly
         btc_avg = sum(c.close for c in btc_candles) / len(btc_candles)
         eth_avg = sum(c.close for c in eth_candles) / len(eth_candles)
-        # BTC should be much higher than ETH
+        # BTC baseline (~91k) should be much higher than ETH (~3.3k)
         assert btc_avg > eth_avg
+        assert btc_avg > 50000.0
+        assert eth_avg < 10000.0
+        assert all(c.source == "coindcx_dev_sim" for c in btc_candles + eth_candles)
 
-    def test_synthetic_candles_have_correct_interval(self) -> None:
-        """All synthetic candles must have interval='5m'."""
+    def test_synthetic_candles_have_correct_interval_and_source(self) -> None:
+        """All dev-mode synthetic candles must have interval='5m' and source='coindcx_dev_sim'."""
         from core.data.client_coindcx import CoinDCXDataClient
 
         client = CoinDCXDataClient()
-        with mock.patch("httpx.Client.get", side_effect=Exception("offline")):
+        mock_settings = mock.MagicMock(MACROS_ENV="dev")
+        with mock.patch("core.data.client_coindcx.settings", mock_settings), \
+             mock.patch("httpx.Client.get", side_effect=Exception("offline")):
             candles = client.fetch_candles(symbol="BTCUSDT", limit=10)
 
         assert all(c.interval == "5m" for c in candles)
+        assert all(c.source == "coindcx_dev_sim" for c in candles)

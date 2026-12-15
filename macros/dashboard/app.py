@@ -13,6 +13,7 @@ Implements Phase 6:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 from typing import Annotated, Any
@@ -22,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from redis import Redis
 
-from config import log_startup_config, settings
+from config import log_startup_config, settings, validate_required_startup_env
 from dashboard.auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
@@ -44,10 +45,19 @@ logger = logging.getLogger(__name__)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    validate_required_startup_env()
+    logger.info("dashboard starting — env=%s", settings.MACROS_ENV)
+    logger.info("config: %s", log_startup_config())
+    yield
+
+
 app = FastAPI(
     title="Macros Trading Desk",
     docs_url=None,  # disable Swagger UI for security
     redoc_url=None,
+    lifespan=lifespan,
 )
 
 # Shared Redis client and DataAccess layer
@@ -76,15 +86,6 @@ def get_data_access() -> DashboardDataAccess:
         _data_access = DashboardDataAccess(redis_client=get_redis_client())
     return _data_access
 
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    log_fmt = (
-        '{"ts": "%(asctime)s", "lvl": "%(levelname)s", "svc": "dashboard", "msg": %(message)s}'
-    )
-    logging.basicConfig(level=logging.INFO, format=log_fmt)
-    logger.info('"dashboard starting — env=%s"', settings.MACROS_ENV)
-    logger.info('"config: %s"', log_startup_config())
 
 
 # ── Public Endpoints ──────────────────────────────────────────────────────────
@@ -268,6 +269,23 @@ async def api_backtests(
     return JSONResponse(formatted)
 
 
+@app.get("/api/learning/changes")
+async def api_learning_changes(
+    limit: int = 50,
+    session: AuthSession = None,  # type: ignore[assignment]
+) -> JSONResponse:
+    """Return recent parameter adaptation and rollback records as JSON."""
+    changes = get_data_access().get_learning_changes(limit=limit)
+    formatted = []
+    for c in changes:
+        item = dict(c)
+        for k in ("timestamp", "created_at"):
+            if k in item and item[k] is not None:
+                item[k] = item[k].isoformat() if hasattr(item[k], "isoformat") else str(item[k])
+        formatted.append(item)
+    return JSONResponse(formatted)
+
+
 # ── Protected Control Actions (CSRF + Step-Up Auth) ──────────────────────────
 
 
@@ -328,6 +346,7 @@ async def api_control_resume(
     if r:
         r.delete("macros:paused")
         r.delete("macros:kill_switch")
+        r.delete("macros:freeze:global")
     logger.info("Dashboard Control: Trading RESUMED by owner with step-up verification")
 
     if (
@@ -370,6 +389,7 @@ async def api_control_panic(
     if r:
         r.set("macros:kill_switch", "1")
         r.set("macros:paused", "1")
+        r.set("macros:freeze:global", "1")
         r.publish("macros:events", "PANIC_TRIGGERED")
     logger.critical("Dashboard Control: PANIC KILL SWITCH ACTIVATED by owner")
 
@@ -403,3 +423,8 @@ async def api_kronos_accuracy(session: AuthSession) -> JSONResponse:
     client = KronosClient()
     metrics = client.get_accuracy_metrics()
     return JSONResponse(metrics)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("dashboard.app:app", host="0.0.0.0", port=8080, log_config=None)

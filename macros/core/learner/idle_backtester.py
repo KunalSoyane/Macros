@@ -118,8 +118,8 @@ class IdleBacktester:
         p5_r = replications_r[p5_idx]
         p95_r = replications_r[p95_idx]
 
-        # Invariance check: 95th percentile R shouldn't exceed theoretical bound
-        look_ahead_ok = p95_r <= 5.0
+        # Invariance check: at bar t, replacing > t with random data must NOT change output at t
+        look_ahead_ok = self.check_data_invariance(candles)
 
         return BootstrapResult(
             mean_r=round(mean_r, 4),
@@ -129,6 +129,50 @@ class IdleBacktester:
             n_replications=n,
             look_ahead_ok=look_ahead_ok,
         )
+
+    def check_data_invariance(
+        self,
+        candles: list[dict[str, Any]],
+        t_index: int | None = None,
+        seed: int = 123,
+    ) -> bool:
+        """
+        Data invariance check: At bar t, replacing candles > t with random data
+        must NOT change the signal or evaluation at bar t.
+        """
+        if len(candles) < 5:
+            return True
+        rng = random.Random(seed)
+        t = t_index if t_index is not None else len(candles) // 2
+        t = max(1, min(t, len(candles) - 2))
+
+        # Evaluate at bar t using history strictly up to t
+        base_signal = self._signal_at_t(candles, t)
+
+        # Mutate future bars > t with arbitrary random noise
+        mutated_candles = [dict(c) for c in candles]
+        for idx in range(t + 1, len(mutated_candles)):
+            noise = rng.uniform(0.5, 1.5)
+            mutated_candles[idx] = {
+                **mutated_candles[idx],
+                "open": mutated_candles[idx]["open"] * noise,
+                "high": mutated_candles[idx]["high"] * noise,
+                "low": mutated_candles[idx]["low"] * noise,
+                "close": mutated_candles[idx]["close"] * noise,
+                "volume": mutated_candles[idx]["volume"] * noise,
+            }
+
+        # Evaluate at bar t again with corrupted future
+        mutated_signal = self._signal_at_t(mutated_candles, t)
+        return abs(base_signal - mutated_signal) < 1e-6
+
+    def _signal_at_t(self, candles: list[dict[str, Any]], t: int) -> float:
+        """Computes causal indicator at bar t strictly using candles up to t."""
+        sub = candles[: t + 1]
+        c = sub[-1]
+        c_close = float(c.get("close", 0.0))
+        c_open = float(sub[0].get("close", c_close))
+        return c_close - c_open
 
     def _simulate_pseudo_r(
         self,

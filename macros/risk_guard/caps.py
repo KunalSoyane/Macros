@@ -31,11 +31,17 @@ class RiskCapsValidator:
         max_open_positions: int | None = None,
         max_sector_risk_pct: float | None = None,
         max_leverage: float | None = None,
+        max_daily_trades: int | None = None,
     ) -> None:
         self.max_risk_pct = max_risk_pct or settings.MAX_RISK_PER_TRADE_PCT
         self.max_open_positions = max_open_positions or settings.MAX_OPEN_POSITIONS
         self.max_sector_risk_pct = max_sector_risk_pct or settings.SECTOR_RISK_BUDGET_PCT
         self.max_leverage = max_leverage or settings.MAX_LEVERAGE
+        self.max_daily_trades = (
+            max_daily_trades
+            if max_daily_trades is not None
+            else getattr(settings, "MAX_TRADES_PER_DAY", 6)
+        )
 
     def check_open_positions_limit(self, current_open_count: int) -> None:
         """Reject new entry if max open positions reached."""
@@ -43,6 +49,31 @@ class RiskCapsValidator:
             raise CapBreachError(
                 f"Max open positions limit ({self.max_open_positions}) reached. "
                 f"Current: {current_open_count}"
+            )
+
+    def check_daily_trades_limit(self, current_daily_trades: int) -> None:
+        """Reject new entry if max daily trades reached."""
+        if current_daily_trades >= self.max_daily_trades:
+            raise CapBreachError(
+                f"Max daily trades limit ({self.max_daily_trades}) reached. "
+                f"Current: {current_daily_trades}"
+            )
+
+    def check_sector_risk_budget(
+        self,
+        sector_risk_amount: float,
+        new_risk_amount: float,
+        equity: float,
+    ) -> None:
+        """Reject entry if proposed trade exceeds sector risk budget."""
+        if equity <= 0:
+            raise CapBreachError("Equity non-positive; trading disallowed.")
+        max_sector_risk = equity * (self.max_sector_risk_pct / 100.0)
+        total_sector_risk = sector_risk_amount + new_risk_amount
+        if total_sector_risk > max_sector_risk:
+            raise CapBreachError(
+                f"Sector risk budget ({self.max_sector_risk_pct:.1f}% = ₹{max_sector_risk:.2f}) exceeded: "
+                f"current ₹{sector_risk_amount:.2f} + new ₹{new_risk_amount:.2f} = ₹{total_sector_risk:.2f}"
             )
 
     def check_leverage_limit(
