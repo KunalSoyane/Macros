@@ -59,17 +59,17 @@ class SizeResult:
 
 def compute_stop_pct(atr: float, price: float, atr_sl_mult: float = 1.5) -> float:
     """
-    Compute stop-loss percentage as a fraction (e.g. 0.004 for 0.4%)
+    Compute stop-loss percentage as a fraction (e.g. 0.006 for 0.6%)
     from price and ATR(14) using the live 3-branch volatility formula:
-    - Low volatility (ATR% < 0.8%): max(0.004, atr_pct * 0.85)
+    - Low volatility (ATR% < 0.8%): max(0.006, atr_pct * 0.85)
     - Medium volatility (0.8% <= ATR% <= 2.0%): (atr * atr_sl_mult) / price (default 1.5x)
     - High volatility (ATR% > 2.0%): min(price * 0.035, atr * max(1.2, atr_sl_mult)) / price
     """
     if price <= 0.0 or atr <= 0.0:
-        return 0.004
+        return 0.006
     atr_pct = atr / price
     if atr_pct < 0.008:
-        return max(0.004, atr_pct * 0.85)
+        return max(0.006, atr_pct * 0.85)
     elif atr_pct <= 0.020:
         return (atr * atr_sl_mult) / price
     else:

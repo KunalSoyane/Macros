@@ -287,6 +287,6 @@ class TestCoreCannotAccessSigningKey:
             # Item 2: Confirm core gets MACROS_ENV=paper and strategy flags
             assert "MACROS_ENV=paper" in output, "MACROS_ENV=paper not set in macros-core"
             assert "STRATEGY_ORB_ENABLED=false" in output, "STRATEGY_ORB_ENABLED=false missing in macros-core env"
-            assert "STRATEGY_VWAP_PULLBACK_ENABLED=true" in output, "STRATEGY_VWAP_PULLBACK_ENABLED=true missing in macros-core env"
+            assert "STRATEGY_MEAN_REVERSION_ENABLED=true" in output, "STRATEGY_MEAN_REVERSION_ENABLED=true missing in macros-core env"
         except (subprocess.CalledProcessError, FileNotFoundError):
             pytest.skip("Docker container macros-macros-core-1 not accessible for direct env inspection.")

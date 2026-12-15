@@ -263,11 +263,13 @@ class TestMeanReversionStrategy:
         assert p is not None
         assert p.side == "BUY"
 
-    def test_blocked_in_bullish_trend(self) -> None:
+    def test_trend_aligned_in_bullish_trend(self) -> None:
         strat = self._strat()
         snap = _make_snapshot(ema_21=100, atr=2.0, rsi=30, price=95, vwap=100)
-        regime = _make_regime("BULLISH_TREND")
-        assert strat.generate("INFY", snap, regime) is None
+        # BUY pullback is allowed in BULLISH_TREND, blocked in BEARISH_TREND
+        p = strat.generate("INFY", snap, _make_regime("BULLISH_TREND"))
+        assert p is not None and p.side == "BUY"
+        assert strat.generate("INFY", snap, _make_regime("BEARISH_TREND")) is None
 
     def test_blocked_in_high_volatility(self) -> None:
         strat = self._strat()

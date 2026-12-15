@@ -40,7 +40,7 @@ from exec.fees import evaluate_cost_gate, is_crypto_fee_configured
 
 logger = logging.getLogger(__name__)
 
-_ALLOWED_REGIMES = frozenset({"CHOPPY_RANGE", "LOW_VOL"})
+_ALLOWED_REGIMES = frozenset({"CHOPPY_RANGE", "LOW_VOL", "BULLISH_TREND", "BEARISH_TREND"})
 
 
 def is_crypto_symbol(symbol: str) -> bool:
@@ -66,11 +66,13 @@ class MeanReversionStrategy(BaseStrategy):
         equity: float = 1000.0,
         max_risk_pct: float = 2.0,
         max_leverage: float = 5.0,
-        adx_max: float = 20.0,
-        z_thresh: float = 2.0,
-        rsi_low: float = 10.0,
-        rsi_high: float = 90.0,
+        adx_max: float = 30.0,
+        z_thresh: float = 1.5,
+        rsi_low: float = 20.0,
+        rsi_high: float = 80.0,
         min_rr_ratio: float = 1.5,
+        trend_aligned: bool = True,
+        min_stop_pct: float = 0.006,
     ) -> None:
         self.rsi_max = rsi_max
         self.atr_band_k = atr_band_k
@@ -84,6 +86,8 @@ class MeanReversionStrategy(BaseStrategy):
         self.rsi_low = rsi_low
         self.rsi_high = rsi_high
         self.min_rr_ratio = min_rr_ratio
+        self.trend_aligned = trend_aligned
+        self.min_stop_pct = min_stop_pct
 
     def generate(
         self,
@@ -219,6 +223,30 @@ class MeanReversionStrategy(BaseStrategy):
         else:
             self.last_reject = "reversion_signal_unmet"
             return None
+
+        if self.trend_aligned:
+            if regime.regime_label == "BULLISH_TREND" and side != "BUY":
+                self.last_reject = "counter_trend_rejected"
+                return None
+            if regime.regime_label == "BEARISH_TREND" and side != "SELL":
+                self.last_reject = "counter_trend_rejected"
+                return None
+
+        # Enforce minimum stop-loss floor (0.60% default) and scale TP to preserve R:R
+        if self.min_stop_pct > 0.0:
+            cur_stop_pct = stop_dist / entry_price
+            if cur_stop_pct < self.min_stop_pct:
+                scale = self.min_stop_pct / max(1e-9, cur_stop_pct)
+                stop_dist = entry_price * self.min_stop_pct
+                if side == "BUY":
+                    sl = round(entry_price - stop_dist, 2)
+                    tp = round(entry_price + reward * scale, 2)
+                else:
+                    sl = round(entry_price + stop_dist, 2)
+                    tp = round(entry_price - reward * scale, 2)
+                stop_dist = abs(entry_price - sl)
+                reward = abs(tp - entry_price)
+                rr = reward / max(1e-9, stop_dist)
 
         # 5. Cost Gate & min_stop_pct check
         try:

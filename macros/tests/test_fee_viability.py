@@ -26,16 +26,16 @@ class TestComputeStopPct:
     """Verifies the live 3-branch ATR stop formula."""
 
     def test_low_vol_floor(self) -> None:
-        """ATR% = 0.2% -> 0.2% * 0.85 = 0.17% < 0.4% floor -> returns 0.004."""
+        """ATR% = 0.2% -> 0.2% * 0.85 = 0.17% < 0.6% floor -> returns 0.006."""
         stop = compute_stop_pct(atr=0.2, price=100.0)
-        assert stop == 0.004
+        assert stop == 0.006
         assert get_volatility_branch(atr=0.2, price=100.0) == "low_vol"
 
     def test_low_vol_above_floor(self) -> None:
-        """ATR% = 0.6% -> 0.6% * 0.85 = 0.51% -> returns 0.0051."""
-        stop = compute_stop_pct(atr=0.6, price=100.0)
-        assert abs(stop - 0.0051) < 1e-6
-        assert get_volatility_branch(atr=0.6, price=100.0) == "low_vol"
+        """ATR% = 0.75% -> 0.75% * 0.85 = 0.6375% -> returns 0.006375."""
+        stop = compute_stop_pct(atr=0.75, price=100.0)
+        assert abs(stop - 0.006375) < 1e-6
+        assert get_volatility_branch(atr=0.75, price=100.0) == "low_vol"
 
     def test_med_vol_branch(self) -> None:
         """ATR% = 1.0% (between 0.8% and 2.0%) -> 1.5 * ATR / price = 0.015."""
@@ -98,14 +98,14 @@ class TestFeeViabilityFixturesT1toT8:
         res = check_fee_viability(price=2850.0, atr=5.13, equity=10000.0)  # ATR% = 0.18%
         assert res.viable is False
         assert res.size_result.branch == "low_vol"
-        assert res.size_result.stop_pct == 0.004
+        assert res.size_result.stop_pct == 0.006
         assert res.size_result.fee_R > 0.25
 
     def test_t2_reliance_15m(self) -> None:
         res = check_fee_viability(price=2850.0, atr=9.40, equity=10000.0)  # ATR% = 0.33%
         assert res.viable is False
         assert res.size_result.branch == "low_vol"
-        assert res.size_result.stop_pct == 0.004
+        assert res.size_result.stop_pct == 0.006
         assert res.size_result.fee_R > 0.25
 
     def test_t3_irb_5m(self) -> None:
@@ -124,7 +124,7 @@ class TestFeeViabilityFixturesT1toT8:
         res = check_fee_viability(price=82.05, atr=0.263, equity=10000.0)  # ATR% = 0.32%
         assert res.viable is False
         assert res.size_result.branch == "low_vol"
-        assert res.size_result.stop_pct == 0.004
+        assert res.size_result.stop_pct == 0.006
         assert res.size_result.fee_R > 0.25
 
     def test_t6_nhpc_15m(self) -> None:
